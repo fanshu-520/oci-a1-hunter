@@ -1,0 +1,55 @@
+name: OCI A1 Hunter (Singapore)
+
+# Hardened by design:
+# - Only schedule + manual triggers. No pull_request / pull_request_target,
+#   so outside code can never run with the OCI secrets.
+# - The only Action used is actions/checkout, pinned to a full commit SHA.
+# - No third-party Python packages: hunt.py uses the standard library plus
+#   the system openssl binary for OCI request signing.
+on:
+  schedule:
+    # Every 10 minutes, offset from the top of the hour to reduce delays.
+    # GitHub may delay or drop scheduled runs under load.
+    - cron: "3,13,23,33,43,53 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only check auth/capacity/subnet/image, do not create"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+concurrency:
+  group: oci-a1-hunter
+  cancel-in-progress: false
+
+jobs:
+  hunt:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check capacity and create the A1 instance if available
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          GITHUB_TOKEN: ${{ github.token }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          # Kenny named the private-key secret OCI_API_KEY in this repo.
+          OCI_PRIVATE_KEY_PEM: ${{ secrets.OCI_API_KEY }}
+          OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+          OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
+          OCI_IMAGE_OCID: ${{ secrets.OCI_IMAGE_OCID }}
+          OCI_AVAILABILITY_DOMAIN: ${{ secrets.OCI_AVAILABILITY_DOMAIN }}
+          OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
+        run: python3 hunt.py
