@@ -657,7 +657,7 @@ def run(client: OciClient, cfg: Config) -> int:
             f"- 公网 IP：`{public_ip or '尚未分配，请到甲骨文控制台查看'}`\n"
             f"- SSH：{ssh_hint}（Ubuntu 镜像默认用户为 ubuntu）\n\n"
             "定时工作流已自动停用。接下来请立即：\n"
-            "1. 删除 GitHub Secrets 里的 `OCI_PRIVATE_KEY_PEM`；\n"
+            "1. 删除 GitHub Secrets 里的 `OCI_API_KEY`；\n"
             "2. 到甲骨文控制台删除专用用户的 API 密钥；\n"
             "3. 检查 Always Free 用量和账单，确认没有超额；\n"
             "4. 把 SSH 安全列表的来源限制为你自己的 IP。",
