@@ -8,9 +8,9 @@ name: OCI A1 Hunter (Singapore)
 #   the system openssl binary for OCI request signing.
 on:
   schedule:
-    # Every 10 minutes, offset from the top of the hour to reduce delays.
-    # GitHub may delay or drop scheduled runs under load.
-    - cron: "3,13,23,33,43,53 * * * *"
+    # Hourly trigger; each run loops internally for ~50 minutes because
+    # GitHub schedule triggers are often delayed or dropped.
+    - cron: "3 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -26,12 +26,12 @@ permissions:
 
 concurrency:
   group: oci-a1-hunter
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   hunt:
-    runs-on: ubuntu-slim
-    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
     steps:
       - name: Check out this repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,6 +41,8 @@ jobs:
       - name: Check capacity and create the A1 instance if available
         env:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          HUNT_LOOP_MINUTES: "50"
+          HUNT_RETRY_SECONDS: "120"
           GITHUB_TOKEN: ${{ github.token }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
