@@ -45,6 +45,12 @@ CAPACITY_PRECHECK = os.environ.get("OCI_CAPACITY_PRECHECK", "true").strip().lowe
     "false",
     "no",
 }
+# GitHub schedule triggers are often delayed or dropped, so one run can loop
+# internally: keep retrying while there is no capacity, up to this many
+# minutes (0 = single attempt, the default for manual/dry runs).
+LOOP_MINUTES = float(os.environ.get("HUNT_LOOP_MINUTES", "0") or 0)
+RETRY_SECONDS = int(os.environ.get("HUNT_RETRY_SECONDS", "120") or 120)
+LAST_STATUS = ""
 
 IAAS_HOST = f"iaas.{REGION}.oraclecloud.com"
 IDENTITY_HOST = f"identity.{REGION}.oci.oraclecloud.com"
@@ -126,6 +132,9 @@ def mask_ocid(value: str) -> str:
 
 
 def set_output(name: str, value: str) -> None:
+    global LAST_STATUS
+    if name == "status":
+        LAST_STATUS = value
     path = os.environ.get("GITHUB_OUTPUT")
     if path:
         with open(path, "a", encoding="utf-8") as fh:
@@ -414,7 +423,25 @@ def main() -> int:
         with os.fdopen(key_fd, "w", encoding="utf-8") as fh:
             fh.write(cfg.private_key_pem)
         client = OciClient(cfg, key_path)
-        return run(client, cfg)
+        deadline = time.monotonic() + LOOP_MINUTES * 60
+        attempt = 0
+        while True:
+            attempt += 1
+            result = run(client, cfg)
+            remaining = deadline - time.monotonic()
+            if (
+                DRY_RUN
+                or LAST_STATUS not in {"no_capacity", "rate_limited"}
+                or remaining <= 0
+            ):
+                return result
+            wait = min(RETRY_SECONDS, max(1, int(remaining)))
+            print(
+                f"第 {attempt} 次尝试暂无容量，{wait} 秒后重试"
+                f"（本轮还剩约 {int(remaining // 60)} 分钟）。",
+                flush=True,
+            )
+            time.sleep(wait)
     finally:
         try:
             key_path.write_bytes(b"\0" * max(1, key_path.stat().st_size))
@@ -641,11 +668,11 @@ def run(client: OciClient, cfg: Config) -> int:
         public_ip = fetch_public_ip(client, cfg, instance_id) if instance_id else ""
         set_output("status", "launched")
         set_output("public_ip", public_ip)
-        ssh_hint = f"`ssh ubuntu@{public_ip}`" if public_ip else "到甲骨文控制台查看公网 IP 后 SSH 登录"
+        ssh_hint = "到甲骨文控制台查看公网 IP 后，用 `ssh ubuntu@<公网IP>` 登录"
         write_summary(
             "## A1 实例已创建\n\n"
             f"- 名称：`{DISPLAY_NAME}`\n- 状态：`{state}`\n- 可用域：`{ad}`\n"
-            f"- 公网 IP：`{public_ip or '尚未分配，请到控制台查看'}`\n- SSH：{ssh_hint}\n\n"
+            f"- SSH：{ssh_hint}\n\n"
             "请删除 GitHub Secrets 里的 OCI 私钥，并到甲骨文控制台删除专用用户的 API 密钥。\n"
         )
         notify_and_disable(
@@ -654,7 +681,6 @@ def run(client: OciClient, cfg: Config) -> int:
             f"- 名称：`{DISPLAY_NAME}`\n"
             f"- 状态：`{state}`\n"
             f"- 可用域：`{ad}`\n"
-            f"- 公网 IP：`{public_ip or '尚未分配，请到甲骨文控制台查看'}`\n"
             f"- SSH：{ssh_hint}（Ubuntu 镜像默认用户为 ubuntu）\n\n"
             "定时工作流已自动停用。接下来请立即：\n"
             "1. 删除 GitHub Secrets 里的 `OCI_API_KEY`；\n"
