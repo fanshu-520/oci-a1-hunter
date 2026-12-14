@@ -39,6 +39,7 @@ jobs:
           persist-credentials: false
 
       - name: Check capacity and create the A1 instance if available
+              id: hunt
         env:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
           HUNT_LOOP_MINUTES: "50"
@@ -55,3 +56,12 @@ jobs:
           OCI_AVAILABILITY_DOMAIN: ${{ secrets.OCI_AVAILABILITY_DOMAIN }}
           OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
         run: python3 hunt.py
+        
+      # GitHub schedule triggers for this repo are dropped for hours, so a
+      # no-capacity run dispatches the next round itself. The hourly
+      # schedule stays as a backup in case the chain ever breaks.
+      - name: Dispatch next round if still no capacity
+        if: steps.hunt.outputs.status == 'no_capacity' || steps.hunt.outputs.status == 'rate_limited'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run hunt.yml --ref main -f dry_run=false
