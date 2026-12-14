@@ -39,7 +39,7 @@ jobs:
           persist-credentials: false
 
       - name: Check capacity and create the A1 instance if available
-          id: hunt
+        id: hunt
         env:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
           HUNT_LOOP_MINUTES: "50"
