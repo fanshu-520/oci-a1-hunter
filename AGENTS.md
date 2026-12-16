@@ -22,7 +22,8 @@ Always Free 机器，各抢 1 台：
 - A1 总量不得超过 2 OCPU / 12 GB。旧教程的 4 OCPU/24 GB 已超出当前
   Always Free 额度（1,500 OCPU 小时 + 9,000 GB 小时/月），禁止照抄。
 - AMD 只建 1 台 `VM.Standard.E2.1.Micro`，不建其他任何 AMD/付费规格。
-- 所有启动盘合计不得超过 200 GB Always Free 块存储额度（两台各 50 GB）。
+- 启动卷和普通块卷合计不得超过 200 GB Always Free 块存储额度（两台各 50 GB）。
+  其他区间如有用量，请在仓库变量 `HUNT_RESERVED_STORAGE_GBS` 里预留。
 - 不创建目标之外的任何云资源（数据库、负载均衡、额外卷、预留 IP 等）。
 - OCI 侧已有保护，不要删除或放宽：配额策略 `a1-hunter-quota`
   （A1 上限 2 核/12 GB、存储 200 GB，作用于 compartment `a1-hunter`）
@@ -60,12 +61,13 @@ Always Free 机器，各抢 1 台：
 - Kenny 已授权 full access：出问题先自行修复，特别严重才找他。
   但「没抢到」不等于「在跑」——检查进度必须同时确认 Issue 和
   Actions 确实有运行在进行；链条断了（超过约 70 分钟无运行）先重启链条。
-- 改 `hunt.py` 后：先本地跑 `python3 -m unittest test_hunt` 全过，
+- 改 `hunt.py` 后：先本地跑 `python3 -m unittest discover -b` 全过，
   行为变化同步更新测试；推送后先跑一轮 dry run 验证，
-  再手动派发 `dry_run=false` 的正式轮（会取消正在跑的旧轮，属正常），
+  再手动派发 `dry_run=false` 的正式轮（正式轮串行排队，dry run 单独执行），
   确认新轮在跑才算改完。
-- 状态约定不要乱改：`no_capacity` / `rate_limited` 触发下一轮；
-  任一台抢到只建 Issue 通知、另一台继续抢；两台都齐才停用工作流。
+- `no_capacity` / `rate_limited` / `pending` / `retry` 触发下一轮。
+  创建待核实期间保留机器人提醒。任一台确认运行后建 Issue 通知，另一台继续抢。
+  只有两个不同的目标实例均为 RUNNING 且通知成功才停用工作流。
   非容量错误要写进运行摘要并保持链条存活，不能让一台的失败拖死另一台。
 - 容量报告说 AVAILABLE 不等于能创建成功（新加坡经常报告有量、
   创建时 Out of host capacity），以创建结果为准，不要据此向 Kenny 报喜。

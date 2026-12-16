@@ -25,8 +25,9 @@ permissions:
   actions: write
 
 concurrency:
-  group: oci-a1-hunter
-  cancel-in-progress: true
+  # A diagnostic run must never interrupt a launch. All writers share one group.
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'oci-a1-hunter-dry-run' || 'oci-a1-hunter' }}
+  cancel-in-progress: false
 
 jobs:
   hunt:
@@ -38,12 +39,40 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check capacity and create the A1 instance if available
+      - name: Run offline tests before loading OCI credentials
+        run: python3 -m unittest discover -b
+
+      # A scheduled run can already be queued when the previous run disables us.
+      - name: Check that the workflow is still active
+        id: workflow
+        if: github.event_name == 'schedule' || !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for delay in 0 5 20 60; do
+            sleep "$delay"
+            if state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/hunt.yml" --jq '.state'); then
+              case "$state" in
+                active)
+                  echo 'active=true' >> "$GITHUB_OUTPUT"
+                  exit 0 ;;
+                disabled_*|deleted)
+                  echo "工作流已停用，跳过排队中的正式轮。" >> "$GITHUB_STEP_SUMMARY"
+                  exit 0 ;;
+              esac
+            fi
+          done
+          echo "::error::无法确认工作流仍启用，本轮不创建实例。"
+          exit 1
+
+      - name: Check capacity and hunt A1 and AMD
         id: hunt
+        if: (github.event_name == 'workflow_dispatch' && inputs.dry_run) || steps.workflow.outputs.active == 'true'
         env:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
           HUNT_LOOP_MINUTES: "50"
           HUNT_RETRY_SECONDS: "120"
+          HUNT_RESERVED_STORAGE_GBS: ${{ vars.HUNT_RESERVED_STORAGE_GBS }}
           GITHUB_TOKEN: ${{ github.token }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
@@ -53,15 +82,18 @@ jobs:
           OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
           OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
           OCI_IMAGE_OCID: ${{ secrets.OCI_IMAGE_OCID }}
+          OCI_AMD_IMAGE_OCID: ${{ secrets.OCI_AMD_IMAGE_OCID }}
           OCI_AVAILABILITY_DOMAIN: ${{ secrets.OCI_AVAILABILITY_DOMAIN }}
           OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
         run: python3 hunt.py
-        
+
       # GitHub schedule triggers for this repo are dropped for hours, so a
       # no-capacity run dispatches the next round itself. The hourly
       # schedule stays as a backup in case the chain ever breaks.
-      - name: Dispatch next round if still no capacity
-        if: steps.hunt.outputs.status == 'no_capacity' || steps.hunt.outputs.status == 'rate_limited'
+      - name: Dispatch next round for unfinished targets
+        if: >-
+          (github.event_name == 'schedule' || !inputs.dry_run) &&
+          contains(fromJSON('["no_capacity","rate_limited","retry","pending"]'), steps.hunt.outputs.status)
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run hunt.yml --ref main -f dry_run=false

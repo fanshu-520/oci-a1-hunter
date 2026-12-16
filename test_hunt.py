@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("OCI_DISPLAY_NAME", "kenny-a1-sg")
 
@@ -110,7 +111,7 @@ def make_cfg():
         user_ocid="ocid1.user.oc1..test",
         fingerprint="00:" * 15 + "00",
         private_key_pem="unused",
-        compartment_ocid="ocid1.tenancy.oc1..test",
+        compartment_ocid="ocid1.compartment.oc1..test",
         subnet_ocid="",
         image_ocid="",
         availability_domain="",
@@ -127,18 +128,36 @@ class FakeClient:
         self.existing = existing
         self.existing_amd = existing_amd
         self.launch_bodies = []
+        self.launch_tokens = []
+        self.responses = {}
+        self.faults = {}
+        self.extra = []
+        self.inventory_reads = 0
+        self.pending = set()
+        self.holds = {}
+        self.known_ids = {}
 
     def list_all(self, host, path, query=None):
+        if path in self.faults:
+            raise hunt.HuntError("HTTP 503")
         if path.endswith("/instances"):
-            found = []
+            if query["compartmentId"] == make_cfg().tenancy_ocid:
+                if "root" in self.faults:
+                    raise hunt.HuntError("HTTP 503")
+                return []
+            self.inventory_reads += 1
+            found = list(self.extra)
             if self.existing:
                 found.append({
+                    "id": "a1",
+                    "shapeConfig": {"ocpus": 2, "memoryInGBs": 12},
                     "shape": hunt.SHAPE,
                     "displayName": "kenny-a1-sg",
                     "lifecycleState": "RUNNING",
                 })
             if self.existing_amd:
                 found.append({
+                    "id": "amd",
                     "shape": hunt.AMD_SHAPE,
                     "displayName": "kenny-amd-sg",
                     "lifecycleState": "RUNNING",
@@ -156,6 +175,8 @@ class FakeClient:
                 }
             ]
         if path.endswith("/images"):
+            if query["shape"] in self.faults:
+                return []
             if (query or {}).get("shape") == hunt.AMD_SHAPE:
                 return [{
                     "id": "ocid1.image.oc1.ap-singapore-1.x86",
@@ -167,14 +188,16 @@ class FakeClient:
                 "displayName": "Canonical-Ubuntu-24.04-aarch64-2026.01.01-0",
                 "lifecycleState": "AVAILABLE",
             }]
-        if path.endswith("/bootVolumes"):
+        if path.endswith(("/bootVolumes", "/volumes")):
             return []
-        if path.endswith("/vnicAttachments"):
-            return [{"vnicId": "ocid1.vnic.oc1.ap-singapore-1.test"}]
         raise AssertionError(path)
 
     def request(self, method, host, path, query=None, body=None, extra_headers=None):
+        if method == "GET" and "/images/" in path:
+            return self.responses[path]
         if path.endswith("/computeCapacityReports"):
+            if "precheck" in self.responses:
+                return self.responses["precheck"]
             req = body["shapeAvailabilities"][0]
             shape = req["instanceShape"]
             if shape == hunt.AMD_SHAPE:
@@ -197,17 +220,26 @@ class FakeClient:
             )
         if path.endswith("/instances") and method == "POST":
             self.launch_bodies.append(body)
-            return 201, {"id": "ocid1.instance.oc1.ap-singapore-1.test", "lifecycleState": "PROVISIONING"}, {}
-        if "/vnics/" in path:
-            return 200, {"publicIp": "203.0.113.10"}, {}
+            self.launch_tokens.append(extra_headers["opc-retry-token"])
+            size = body.get("shapeConfig", {}).get("ocpus", "amd")
+            if size in self.responses:
+                result = self.responses[size]
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return 201, {"id": "a1" if size != "amd" else "amd", "lifecycleState": "PROVISIONING"}, {}
+        if method == "GET" and "/instances/" in path:
+            return self.responses.get(path, (404, {}, {}))
         raise AssertionError(path)
 
 
 class RunFlowTest(unittest.TestCase):
     def setUp(self):
-        os.environ.pop("GITHUB_REPOSITORY", None)
-        os.environ.pop("GITHUB_TOKEN", None)
-        hunt.DRY_RUN = False
+        self.enterContext(patch.dict(os.environ, {}, clear=True))
+        self.enterContext(patch.object(hunt, "DRY_RUN", False))
+        self.notify = self.enterContext(patch.object(hunt, "notify_ready", return_value=True))
+        self.disable = self.enterContext(patch.object(hunt, "disable_workflow", return_value=True))
+        self.summary = self.enterContext(patch.object(hunt, "write_summary"))
 
     def test_no_capacity_does_not_launch(self):
         client = FakeClient(capacity="OUT_OF_HOST_CAPACITY")
@@ -239,7 +271,7 @@ class RunFlowTest(unittest.TestCase):
         self.assertEqual(hunt.run(client, make_cfg()), 0)
         self.assertEqual(len(client.launch_bodies), 1)
         self.assertEqual(client.launch_bodies[0]["shape"], "VM.Standard.E2.1.Micro")
-        self.assertEqual(hunt.LAST_STATUS, "no_capacity")
+        self.assertEqual(hunt.LAST_STATUS, "pending")
 
     def test_a1_falls_back_to_1_ocpu_6gb(self):
         client = FakeClient(
@@ -258,7 +290,258 @@ class RunFlowTest(unittest.TestCase):
         self.assertEqual(hunt.run(client, make_cfg()), 0)
         self.assertEqual(len(client.launch_bodies), 1)
         self.assertEqual(client.launch_bodies[0]["shape"], "VM.Standard.A1.Flex")
-        self.assertEqual(hunt.LAST_STATUS, "launched")
+        self.assertEqual(hunt.LAST_STATUS, "pending")
+        self.disable.assert_not_called()
+
+
+    def test_only_two_confirmed_distinct_running_instances_finish(self):
+        client = FakeClient(capacity="AVAILABLE")
+        hunt.run(client, make_cfg())
+        self.disable.assert_not_called()
+        self.notify.assert_not_called()
+        self.assertEqual(hunt.LAST_STATUS, "pending")
+        hunt.run(client, make_cfg())  # still absent from the inventory
+        self.assertEqual(len(client.launch_bodies), 2)
+        client.existing = client.existing_amd = True
+        hunt.run(client, make_cfg())
+        self.assertEqual(self.notify.call_count, 2)
+        self.disable.assert_called_once()
+        self.assertEqual(len(client.launch_bodies), 2)
+
+    def test_blockers_are_not_successes(self):
+        a1 = dict(id="a1", shape=hunt.SHAPE, displayName=hunt.DISPLAY_NAME,
+                  lifecycleState="RUNNING", shapeConfig={"ocpus": 2, "memoryInGBs": 12})
+        for variant in ({"id": "amd"}, {"id": ""}, {"lifecycleState": "STOPPED"},
+                        {"lifecycleState": "PROVISIONING"}, {"lifecycleState": "TERMINATING"},
+                        {"shapeConfig": {"ocpus": 4, "memoryInGBs": 24}},
+                        {"displayName": hunt.AMD_DISPLAY_NAME}):
+            with self.subTest(variant=variant):
+                client = FakeClient(capacity="AVAILABLE", existing_amd=True)
+                client.extra = [dict(a1, **variant)]
+                hunt.run(client, make_cfg())
+                self.assertEqual(client.launch_bodies, [])
+                self.disable.assert_not_called()
+        client = FakeClient(capacity="AVAILABLE")
+        client.extra = [dict(a1, displayName=hunt.AMD_DISPLAY_NAME)]
+        hunt.run(client, make_cfg())
+        self.assertEqual(client.launch_bodies, [])
+        self.disable.assert_not_called()
+
+    def test_storage_or_inventory_failure_blocks_creation(self):
+        for endpoint in ("instances", "bootVolumes", "volumes"):
+            client = FakeClient(capacity="AVAILABLE")
+            client.faults["/20160918/" + endpoint] = True
+            hunt.run(client, make_cfg())
+            self.assertEqual(client.launch_bodies, [])
+            self.assertEqual(hunt.LAST_STATUS, "retry")
+
+    def test_isolated_discovery_or_root_errors(self):
+        for fault, expected in ((hunt.AMD_SHAPE, hunt.SHAPE), (hunt.SHAPE, hunt.AMD_SHAPE),
+                                ("root", hunt.AMD_SHAPE)):
+            with self.subTest(fault=fault):
+                client = FakeClient(capacity="AVAILABLE")
+                client.faults[fault] = True
+                hunt.run(client, make_cfg())
+                self.assertEqual([b["shape"] for b in client.launch_bodies], [expected])
+                self.summary.assert_called()
+
+    def test_only_explicit_capacity_failure_downgrades(self):
+        client = FakeClient(capacity="AVAILABLE", existing_amd=True)
+        client.responses[2] = (500, {"message": "Out of host capacity"}, {})
+        hunt.run(client, make_cfg())
+        self.assertEqual([b["shapeConfig"]["ocpus"] for b in client.launch_bodies], [2, 1])
+        self.assertNotEqual(*client.launch_tokens)
+        self.assertGreaterEqual(client.inventory_reads, 2)
+
+    def test_permission_denied_never_downgrades(self):
+        client = FakeClient(capacity="AVAILABLE")
+        client.responses[2] = (403, {"code": "NotAuthorizedOrNotFound"}, {})
+        hunt.run(client, make_cfg())
+        self.assertEqual([b["shape"] for b in client.launch_bodies], [hunt.SHAPE, hunt.AMD_SHAPE])
+        self.assertIn("403", str(self.summary.call_args))
+
+    def test_uncertain_launch_waits_even_if_list_is_empty(self):
+        for response in ((500, {}, {}), (201, {}, {}), hunt.HuntError("timeout")):
+            with self.subTest(response=response):
+                client = FakeClient(capacity="AVAILABLE", existing_amd=True)
+                client.responses[2] = response
+                hunt.run(client, make_cfg())
+                hunt.run(client, make_cfg())
+                self.assertEqual(len(client.launch_bodies), 1)
+                self.assertEqual(hunt.LAST_STATUS, "pending")
+                self.disable.assert_not_called()
+
+    def test_capacity_throttle_blocks_launch_and_incomplete_dry_run_fails(self):
+        client = FakeClient(capacity="AVAILABLE")
+        client.responses["precheck"] = (429, {}, {"Retry-After": "180"})
+        hunt.run(client, make_cfg())
+        self.assertEqual(hunt.LAST_STATUS, "rate_limited")
+        self.assertEqual(client.launch_bodies, [])
+        with patch.object(hunt, "DRY_RUN", True):
+            self.assertNotEqual(hunt.run(client, make_cfg()), 0)
+            self.assertNotEqual(hunt.LAST_STATUS, "dry_run_ok")
+        self.assertEqual(client.launch_bodies, [])
+        self.disable.assert_not_called()
+
+    def test_dry_run_never_mutates(self):
+        with patch.object(hunt, "DRY_RUN", True):
+            for ready in (False, True):
+                client = FakeClient(capacity="AVAILABLE", existing=ready, existing_amd=ready)
+                self.assertEqual(hunt.run(client, make_cfg()), 0)
+                self.assertEqual(hunt.LAST_STATUS, "dry_run_ok")
+                self.assertEqual(client.launch_bodies, [])
+        self.notify.assert_not_called()
+        self.disable.assert_not_called()
+
+    def test_issue_and_disable_failures_retry_without_new_launch(self):
+        client = FakeClient(capacity="AVAILABLE", existing=True, existing_amd=True)
+        self.notify.side_effect = [False, True, True, True, True, True]
+        self.disable.side_effect = [False, True]
+        hunt.run(client, make_cfg())
+        self.disable.assert_not_called()
+        self.assertEqual(hunt.LAST_STATUS, "retry")
+        hunt.run(client, make_cfg())
+        self.assertEqual(hunt.LAST_STATUS, "retry")
+        self.assertNotIn("已停用", str(self.summary.call_args))
+        hunt.run(client, make_cfg())
+        self.assertEqual(self.disable.call_count, 2)
+        self.assertEqual(client.launch_bodies, [])
+
+    def test_no_wrong_arch_fallback(self):
+        for arch, name in (("x86", "Ubuntu-aarch64"), ("arm", "Ubuntu-x86")):
+            with self.assertRaises(hunt.HuntError):
+                hunt.choose_image([{"displayName": name}], arch)
+
+    def test_amd_override_checks_image_before_creating(self):
+        os.environ["OCI_AMD_IMAGE_OCID"] = "chosen"
+        image = dict(id="chosen", operatingSystem=hunt.OS_NAME, operatingSystemVersion=hunt.OS_VERSION,
+                     lifecycleState="AVAILABLE", displayName="Canonical-Ubuntu-24.04-aarch64")
+        client = FakeClient(capacity="AVAILABLE", existing=True)
+        client.responses["/20160918/images/chosen"] = (200, image, {})
+        hunt.run(client, make_cfg())
+        self.assertEqual(client.launch_bodies, [])
+        self.assertEqual(hunt.LAST_STATUS, "retry")
+        image["displayName"] = "Canonical-Ubuntu-24.04"
+        hunt.run(client, make_cfg())
+        self.assertEqual(client.launch_bodies[0]["sourceDetails"]["imageId"], "chosen")
+
+    def test_observed_provisioning_blocks_relaunch_after_empty_list(self):
+        client = FakeClient(capacity="AVAILABLE", existing_amd=True)
+        client.extra = [dict(shape=hunt.SHAPE, displayName=hunt.DISPLAY_NAME,
+                             id="a1", lifecycleState="PROVISIONING")]
+        hunt.run(client, make_cfg())
+        client.extra = []
+        hunt.run(client, make_cfg())
+        self.assertEqual(client.launch_bodies, [])
+        self.assertEqual(hunt.LAST_STATUS, "pending")
+
+    def test_recheck_known_id_when_running_instance_disappears_from_listing(self):
+        client = FakeClient(existing=True)
+        hunt.run(client, make_cfg())
+        client.existing = False
+        client.capacity = "AVAILABLE"
+        hunt.run(client, make_cfg())
+        self.assertEqual(client.launch_bodies, [])
+        self.assertEqual(hunt.LAST_STATUS, "pending")
+        client.responses["/20160918/instances/a1"] = (200, {
+            "id": "a1", "displayName": hunt.DISPLAY_NAME, "shape": hunt.SHAPE,
+            "shapeConfig": {"ocpus": 1, "memoryInGBs": 6}, "lifecycleState": "RUNNING",
+        }, {})
+        client.existing_amd = True
+        hunt.run(client, make_cfg())
+        self.assertEqual(client.launch_bodies, [])
+        self.disable.assert_called_once()
+
+    def test_same_name_different_id_does_not_confirm_original_request(self):
+        client = FakeClient(capacity="AVAILABLE", existing_amd=True)
+        client.responses[2] = (201, {"id": "submitted"}, {})
+        hunt.run(client, make_cfg())
+        client.existing = True
+        hunt.run(client, make_cfg())
+        self.disable.assert_not_called()
+        self.assertEqual(hunt.LAST_STATUS, "retry")
+
+    def test_ambiguous_capacity_report_blocks_launch(self):
+        for response in ((503, {}, {}), (200, {}, {}),
+                         (200, {"shapeAvailabilities": [{"availabilityStatus": "AVAILABLE"}]}, {})):
+            with self.subTest(response=response):
+                client = FakeClient(capacity="AVAILABLE")
+                client.responses["precheck"] = response
+                hunt.run(client, make_cfg())
+                self.assertEqual(client.launch_bodies, [])
+                self.assertEqual(hunt.LAST_STATUS, "retry")
+
+    def test_throttle_at_launch_stops_remaining_requests(self):
+        client = FakeClient(capacity="AVAILABLE")
+        client.responses[2] = (429, {}, {"retry-after": "240"})
+        hunt.run(client, make_cfg())
+        self.assertEqual(client.retry_after, 240)
+        self.assertEqual(hunt.LAST_STATUS, "rate_limited")
+        self.assertEqual(len(client.launch_bodies), 1)
+
+    def test_stable_retry_token_for_same_body(self):
+        clients = [FakeClient(capacity="AVAILABLE") for _ in range(2)]
+        for client in clients:
+            hunt.run(client, make_cfg())
+        self.assertEqual(clients[0].launch_tokens, clients[1].launch_tokens)
+        self.assertEqual(len(set(clients[0].launch_tokens)), 2)
+
+    def test_hold_survives_new_runner_and_resolves_after_confirmation(self):
+        os.environ.update(GITHUB_ACTIONS="true", GITHUB_REPOSITORY="owner/hunter")
+        with patch.object(hunt, "github_api") as api:
+            api.side_effect = [(200, []), (201, {"number": 12})]
+            client = FakeClient(capacity="AVAILABLE", existing_amd=True)
+            client.responses[2] = (500, {}, {})
+            hunt.run(client, make_cfg())
+            payload = api.call_args.args[2]
+            self.assertNotIn(client.launch_tokens[0], str(payload))
+            self.assertIn(hunt.hold_marker(hunt.SHAPE), payload["body"])
+            hold = dict(payload, user={"login": "github-actions[bot]"}, number=12)
+            api.side_effect = [(200, [hold]), (200, [hold]), (200, {})]
+            fresh = FakeClient(existing_amd=True, tier_capacity={1: "AVAILABLE"})
+            hunt.run(fresh, make_cfg())
+            self.assertEqual(fresh.launch_bodies, [])
+            self.assertEqual(hunt.LAST_STATUS, "pending")
+            fresh.existing = True
+            hunt.run(fresh, make_cfg())
+            api.assert_called_with("PATCH", "/repos/owner/hunter/issues/12", {"state": "closed"})
+            self.disable.assert_called_once()
+
+    def test_closed_hold_releases_local_wait_only_after_direct_confirmation(self):
+        os.environ.update(GITHUB_ACTIONS="true", GITHUB_REPOSITORY="owner/hunter")
+        client = FakeClient(existing_amd=True)
+        client.pending.add(hunt.SHAPE)
+        client.holds[hunt.SHAPE] = 9
+        with patch.object(hunt, "github_api") as api:
+            api.side_effect = [(200, []), (503, {}), (200, []), (200, {"state": "closed"})]
+            hunt.run(client, make_cfg())
+            self.assertEqual(hunt.LAST_STATUS, "pending")
+            hunt.run(client, make_cfg())
+            self.assertEqual(hunt.LAST_STATUS, "no_capacity")
+            self.assertEqual(client.pending, set())
+            self.assertTrue(all(call.args[0] == "GET" for call in api.call_args_list))
+
+    def test_failed_hold_write_prevents_automatic_handoff(self):
+        os.environ.update(GITHUB_ACTIONS="true", GITHUB_REPOSITORY="owner/hunter")
+        client = FakeClient(capacity="AVAILABLE", existing_amd=True)
+        with patch.object(hunt, "github_api", side_effect=[(200, []), (503, {}), (503, {})]), \
+                patch.object(hunt, "load_config", return_value=make_cfg()), \
+                patch.object(hunt, "OciClient", return_value=client), \
+                patch.object(hunt, "LOOP_MINUTES", 0):
+            with self.assertRaises(hunt.HuntError):
+                hunt.main()
+        self.assertEqual(hunt.LAST_STATUS, "hold_failed")
+        self.assertEqual(len(client.launch_bodies), 1)
+
+    def test_pending_issue_lookup_failure_blocks_and_fake_author_is_ignored(self):
+        os.environ.update(GITHUB_ACTIONS="true", GITHUB_REPOSITORY="owner/hunter")
+        forged = {"body": hunt.hold_marker(hunt.SHAPE), "user": {"login": "other"}}
+        client = FakeClient(capacity="AVAILABLE", existing_amd=True)
+        with patch.object(hunt, "github_api", side_effect=[(503, {}), (200, [forged]), (201, {"number": 1})]):
+            hunt.run(client, make_cfg())
+            self.assertEqual(client.launch_bodies, [])
+            hunt.run(client, make_cfg())
+            self.assertEqual(len(client.launch_bodies), 1)
 
 
 if __name__ == "__main__":
