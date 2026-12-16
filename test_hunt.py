@@ -461,9 +461,35 @@ class RunFlowTest(unittest.TestCase):
         self.disable.assert_not_called()
         self.assertEqual(hunt.LAST_STATUS, "retry")
 
+    def test_available_without_optional_count_allows_attempt_but_not_success(self):
+        for fields in ({}, {"availableCount": None}):
+            with self.subTest(fields=fields):
+                client = FakeClient(existing_amd=True)
+                report = {"availabilityStatus": "AVAILABLE", **fields}
+                client.responses["precheck"] = (200, {"shapeAvailabilities": [report]}, {})
+                with patch.object(hunt, "DRY_RUN", True):
+                    self.assertEqual(hunt.run(client, make_cfg()), 0)
+                    self.assertEqual(client.launch_bodies, [])
+                hunt.run(client, make_cfg())
+                self.assertEqual(len(client.launch_bodies), 1)
+                self.assertEqual(hunt.LAST_STATUS, "pending")
+                self.disable.assert_not_called()
+
+    def test_explicit_zero_count_skips_creation(self):
+        client = FakeClient()
+        report = {"availabilityStatus": "AVAILABLE", "availableCount": 0}
+        client.responses["precheck"] = (200, {"shapeAvailabilities": [report]}, {})
+        hunt.run(client, make_cfg())
+        self.assertEqual(client.launch_bodies, [])
+        self.assertEqual(hunt.LAST_STATUS, "no_capacity")
+
     def test_ambiguous_capacity_report_blocks_launch(self):
         for response in ((503, {}, {}), (200, {}, {}),
-                         (200, {"shapeAvailabilities": [{"availabilityStatus": "AVAILABLE"}]}, {})):
+                         (200, {"shapeAvailabilities": [{"availableCount": 1}]}, {}),
+                         (200, {"shapeAvailabilities": [{"availabilityStatus": "UNKNOWN"}]}, {}),
+                         (200, {"shapeAvailabilities": [
+                             {"availabilityStatus": "AVAILABLE", "availableCount": -1}
+                         ]}, {})):
             with self.subTest(response=response):
                 client = FakeClient(capacity="AVAILABLE")
                 client.responses["precheck"] = response

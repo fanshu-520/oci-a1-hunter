@@ -603,9 +603,11 @@ def capacity_status(
         return "no_capacity"
     if availability == "HARDWARE_NOT_SUPPORTED":
         raise HuntError("该可用域不支持此规格")
-    if availability != "AVAILABLE" or type(count) is not int or count < 0:
+    # Singapore reports AVAILABLE without availableCount. Only an explicit zero
+    # rules out an attempt. Instance readiness still requires a fresh RUNNING record.
+    if availability != "AVAILABLE" or (count is not None and (type(count) is not int or count < 0)):
         raise HuntError("容量报告状态或数量不明确")
-    return "available" if count else "no_capacity"
+    return "no_capacity" if count == 0 else "available"
 
 
 def discover_image(
