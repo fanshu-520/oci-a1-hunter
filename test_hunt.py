@@ -120,8 +120,9 @@ def make_cfg():
 
 class FakeClient:
     def __init__(self, capacity="OUT_OF_HOST_CAPACITY", existing=False,
-                 amd_capacity=None, existing_amd=False):
+                 amd_capacity=None, existing_amd=False, tier_capacity=None):
         self.capacity = capacity
+        self.tier_capacity = tier_capacity or {}
         self.amd_capacity = capacity if amd_capacity is None else amd_capacity
         self.existing = existing
         self.existing_amd = existing_amd
@@ -174,8 +175,14 @@ class FakeClient:
 
     def request(self, method, host, path, query=None, body=None, extra_headers=None):
         if path.endswith("/computeCapacityReports"):
-            shape = body["shapeAvailabilities"][0]["instanceShape"]
-            cap = self.amd_capacity if shape == hunt.AMD_SHAPE else self.capacity
+            req = body["shapeAvailabilities"][0]
+            shape = req["instanceShape"]
+            if shape == hunt.AMD_SHAPE:
+                cap = self.amd_capacity
+            else:
+                cap = self.tier_capacity.get(
+                    req.get("instanceShapeConfig", {}).get("ocpus"), self.capacity
+                )
             return (
                 200,
                 {
@@ -233,6 +240,18 @@ class RunFlowTest(unittest.TestCase):
         self.assertEqual(len(client.launch_bodies), 1)
         self.assertEqual(client.launch_bodies[0]["shape"], "VM.Standard.E2.1.Micro")
         self.assertEqual(hunt.LAST_STATUS, "no_capacity")
+
+    def test_a1_falls_back_to_1_ocpu_6gb(self):
+        client = FakeClient(
+            capacity="OUT_OF_HOST_CAPACITY",
+            tier_capacity={1: "AVAILABLE"},
+            amd_capacity="OUT_OF_HOST_CAPACITY",
+        )
+        self.assertEqual(hunt.run(client, make_cfg()), 0)
+        self.assertEqual(len(client.launch_bodies), 1)
+        body = client.launch_bodies[0]
+        self.assertEqual(body["shape"], "VM.Standard.A1.Flex")
+        self.assertEqual(body["shapeConfig"], {"ocpus": 1, "memoryInGBs": 6})
 
     def test_existing_amd_still_hunts_a1(self):
         client = FakeClient(capacity="AVAILABLE", existing_amd=True)

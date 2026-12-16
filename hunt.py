@@ -36,6 +36,10 @@ REGION = "ap-singapore-1"
 SHAPE = "VM.Standard.A1.Flex"
 OCPUS = 2
 MEMORY_GBS = 12
+# Try the full Always Free size first; if the host has no room for it,
+# fall back to 1 OCPU / 6 GB in the same attempt (Kenny, 2026-12-16).
+# A 1/6 instance can be resized to 2/12 later when capacity allows.
+A1_TIERS = [(OCPUS, MEMORY_GBS), (1, 6)]
 BOOT_VOLUME_GBS = 50
 DISPLAY_NAME = os.environ.get("OCI_DISPLAY_NAME", "kenny-a1-sg").strip() or "kenny-a1-sg"
 AMD_SHAPE = "VM.Standard.E2.1.Micro"
@@ -738,9 +742,10 @@ def run(client: OciClient, cfg: Config) -> int:
     if DRY_RUN:
         # Exercise the capacity reports too, without creating anything.
         if not a1_done:
-            capacity_status(
-                client, cfg, ad, SHAPE, {"ocpus": OCPUS, "memoryInGBs": MEMORY_GBS}
-            )
+            for ocpus, memory in A1_TIERS:
+                capacity_status(
+                    client, cfg, ad, SHAPE, {"ocpus": ocpus, "memoryInGBs": memory}
+                )
         if not amd_done:
             capacity_status(client, cfg, ad, AMD_SHAPE, None)
         set_output("status", "dry_run_ok")
@@ -760,27 +765,38 @@ def run(client: OciClient, cfg: Config) -> int:
     errors: list[str] = []
 
     if not a1_done:
-        cap = capacity_status(
-            client, cfg, ad, SHAPE, {"ocpus": OCPUS, "memoryInGBs": MEMORY_GBS}
-        )
-        if cap == "no_capacity":
-            print("A1 暂无容量，本次不尝试创建 A1。")
-        else:
+        a1_errors: list[str] = []
+        for ocpus, memory in A1_TIERS:
+            cap = capacity_status(
+                client, cfg, ad, SHAPE, {"ocpus": ocpus, "memoryInGBs": memory}
+            )
+            if cap == "no_capacity":
+                print(f"A1 {ocpus} OCPU/{memory} GB 暂无容量。")
+                continue
             outcome, data = launch_instance(
                 client, cfg, ad, subnet_id, a1_image_id, SHAPE, DISPLAY_NAME,
-                {"ocpus": OCPUS, "memoryInGBs": MEMORY_GBS},
+                {"ocpus": ocpus, "memoryInGBs": memory},
             )
             if outcome == "launched":
                 a1_done = True
                 state = str(data.get("lifecycleState") or "PROVISIONING")
-                print(f"A1 创建成功：{DISPLAY_NAME}（{state}）")
+                print(f"A1 创建成功：{DISPLAY_NAME} {ocpus} OCPU/{memory} GB（{state}）")
                 if data.get("id"):
                     fetch_public_ip(client, cfg, str(data["id"]))
+                size_note = (
+                    f"- 规格：`{SHAPE}` {ocpus} OCPU / {memory} GB\n"
+                    + (
+                        "- 这是降级规格（先抢到再说），后续可在容量允许时扩容到 2 OCPU/12 GB"
+                        "（扩容需停机，且重启同样需要容量）。\n"
+                        if (ocpus, memory) != (OCPUS, MEMORY_GBS)
+                        else ""
+                    )
+                )
                 if amd_done:
                     notify_and_disable(
                         f"✅ 甲骨文新加坡 A1 已创建：{DISPLAY_NAME}",
                         "新加坡免费 A1 机器已经抢到，AMD 也已齐，定时工作流已自动停用。\n\n"
-                        f"- 名称：`{DISPLAY_NAME}`\n- 状态：`{state}`\n- 可用域：`{ad}`\n"
+                        f"- 名称：`{DISPLAY_NAME}`\n{size_note}- 状态：`{state}`\n- 可用域：`{ad}`\n"
                         f"- SSH：{SSH_HINT}（Ubuntu 镜像默认用户为 ubuntu）\n\n" + CLEANUP_STEPS,
                     )
                 else:
@@ -788,13 +804,22 @@ def run(client: OciClient, cfg: Config) -> int:
                         f"✅ 甲骨文新加坡 A1 已创建：{DISPLAY_NAME}（AMD 继续抢）",
                         "新加坡免费 A1 机器已经抢到。AMD 免费机还没抢到，工作流会继续运行，"
                         "密钥先不要删。\n\n"
-                        f"- 名称：`{DISPLAY_NAME}`\n- 状态：`{state}`\n- 可用域：`{ad}`\n"
+                        f"- 名称：`{DISPLAY_NAME}`\n{size_note}- 状态：`{state}`\n- 可用域：`{ad}`\n"
                         f"- SSH：{SSH_HINT}（Ubuntu 镜像默认用户为 ubuntu）",
                     )
-            elif outcome == "rate_limited":
+                break
+            if outcome == "rate_limited":
                 rate_limited = True
-            elif outcome == "error":
-                errors.append(f"A1：{describe_error(int(data.get('status') or 0), data.get('data'))}")
+                break
+            if outcome == "error":
+                a1_errors.append(
+                    f"A1 {ocpus} OCPU/{memory} GB："
+                    f"{describe_error(int(data.get('status') or 0), data.get('data'))}"
+                )
+                continue
+            # no_capacity at launch time: fall through to the smaller tier.
+        if not a1_done and a1_errors:
+            errors.extend(a1_errors)
 
     if not amd_done and not rate_limited:
         cap = capacity_status(client, cfg, ad, AMD_SHAPE, None)
