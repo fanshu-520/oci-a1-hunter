@@ -1,101 +1,79 @@
-# 甲骨文新加坡免费 A1 自动创建（GitHub Actions 加固版）
+# 甲骨文新加坡免费机自动抢机（oci-a1-hunter）
 
-每 10 分钟检查一次新加坡 `ap-singapore-1` 的 Ampere A1 容量，有货时自动创建一台：
+在 Kenny 的甲骨文（OCI）新加坡主区域 `ap-singapore-1`（Pay As You Go 账号）
+自动蹲守 Always Free 容量，抢两台免费机，各 1 台：
 
-- 规格：`VM.Standard.A1.Flex`，2 OCPU / 12 GB（当前 Always Free A1 额度）
-- 镜像：Canonical Ubuntu 24.04 ARM64（自动选最新平台镜像）
-- 启动盘：50 GB
-- 名称：`kenny-a1-sg`，分配公网 IP
-- 成功后自动创建 GitHub Issue 通知你，并自动停用定时工作流
+| 机器 | 规格 | 实例名 | 系统 |
+| --- | --- | --- | --- |
+| A1（ARM） | `VM.Standard.A1.Flex`：先试 2 OCPU/12 GB，无容量同轮降级试 1 OCPU/6 GB | `kenny-a1-sg` | Canonical Ubuntu 24.04 aarch64（自动选最新） |
+| AMD（x86） | `VM.Standard.E2.1.Micro`：1/8 OCPU/1 GB | `kenny-amd-sg` | Canonical Ubuntu 24.04 x86（自动选最新） |
+
+两台启动盘各 50 GB（合计 100 GB，在 200 GB Always Free 块存储额度内），
+都分配公网 IP。哪台先抢到先建 GitHub Issue 通知，另一台继续抢；
+两台都齐后自动停用工作流。降级抢到的 1 OCPU/6 GB A1，
+后续在容量允许时扩容到 2 OCPU/12 GB（扩容需停机，重启同样需要容量）。
+
+> 当前状态（2026-12-16）：尚未抢到，工作流持续运行中。
+> 新加坡 A1 长期无容量；AMD 在 2026-12-16 的 dry run 中也显示无容量。
+> 容量报告偶尔显示 AVAILABLE，但实际创建仍可能 Out of host capacity，
+> 以创建结果为准。
+>
+> 本仓库的规矩（上限、密钥、改动流程、清理清单）见 [AGENTS.md](AGENTS.md)，
+> 改代码或运维前先读它。
+
+## 怎么运行
+
+GitHub 的定时触发对本仓库大量延迟/丢弃（实测每小时定时也曾数小时不投递），
+所以实际运行方式是**自触发长循环**：
+
+- 每轮运行约 50 分钟，内部每 2 分钟重试一次：依次试 A1 2核12G →
+  A1 1核6G → AMD，每次先查已有实例防重复、再做容量预检、有量才创建。
+- 一轮结束仍无容量（或被限流）时，工作流自动派发下一轮，接续不断。
+- 每小时定时（cron `3 * * * *`）只作备份，链条断了时兜底重启。
+- 手动运行默认 `dry_run=true`，只检查鉴权/可用域/子网/镜像/容量，不创建。
+- 仓库为 **Public**，GitHub Actions 分钟免费，长循环不产生分钟费用；
+  Secrets 不随公开仓库公开，成功通知不写公网 IP。
+- Muse 侧每小时检查一次（同时确认 Issue 和工作流确实在运行，
+  链条断了先自行重启），每天 18:00（UTC+8）向 Kenny 汇报进度。
 
 ## 安全设计
 
-- 仓库必须设为 **Private**，且只有你一个人有写权限；GitHub 账号开启 MFA / Passkey。
-- 工作流只有定时和手动两种触发方式，没有 `pull_request` / `pull_request_target`，
-  外部代码无法带着 Secrets 运行。
-- 唯一用到的 Action 是官方 `actions/checkout`，并锁定到完整 commit SHA。
-- 脚本不安装任何第三方 Python 包，只用标准库和系统自带的 `openssl` 做 OCI 请求签名。
-- 甲骨文那边使用一个**专用 IAM 用户**，只给它在专用 compartment 里创建实例所需的权限，
-  不给管理员、账单和身份管理权限。
-- 每次创建前先检查是否已有 A1 实例、现有启动盘总量是否会超过 200 GB，
-  避免重复创建和超额。
-- 私钥只放在 GitHub Secrets 里，绝不要提交到仓库，也不要发到聊天里。
+- 工作流只有 `schedule` + `workflow_dispatch` + 自触发，
+  没有 `pull_request` / `pull_request_target`，外部代码无法带着 Secrets 运行。
+- 唯一 Action 是官方 `actions/checkout`，锁定完整 commit SHA，
+  `persist-credentials: false`；权限最小化：
+  `contents: read`、`issues: write`、`actions: write`。
+- `hunt.py` 只用 Python 标准库 + 系统 `openssl` 做 OCI RSA-SHA256 签名，
+  不安装第三方包；私钥运行时写入临时文件（0600），结束覆写删除，
+  日志不打印私钥、Authorization 头和公网 IP。
+- OCI 侧使用专用 IAM 用户 `a1-hunter-bot`（组 `a1-hunters`），
+  权限只限专用 compartment `a1-hunter` 内的实例/卷/网络等最小集合，
+  无管理员权限、无控制台密码。API 私钥由 Kenny 本人填入 GitHub Secret，
+  不经过聊天或文件。
+- 创建前防重复（同规格/同名已存在不建）、查根 compartment 是否已有 A1
+  （防共用额度超额）、查启动盘总量不超 200 GB。
 
-残余风险：GitHub Secrets 不是零风险。任何能改这个仓库工作流的人，理论上都能让
-工作流把密钥带出去；你同时也在信任 GitHub 本身。所以专用用户 + 最小权限 +
-抢到后立即删密钥，这三件事不要省。
+残余风险：GitHub Secrets 不是零风险。任何能改本仓库工作流的人，
+理论上都能让工作流把密钥带出去；同时也在信任 GitHub 本身和账号安全。
+所以专用用户 + 最小权限 + 抢齐后立即删密钥，这三件事不要省。
 
-## 费用
+## 费用与保护
 
-- 甲骨文：规格和启动盘都在 Always Free 额度内时，实例本身不收费。
-  前提是账号里没有其他 A1 实例共用额度、块存储总量不超过 200 GB，
-  且没有附加付费资源。Pay As You Go 账号超额部分会按量收费，
-  所以脚本把规格锁死在 2 OCPU / 12 GB，并做了防重复和启动盘检查；
-  创建后仍请到控制台核对 Always Free 用量和账单。
-- GitHub Actions：私有仓库使用 `ubuntu-slim` 小型运行器，每 10 分钟跑一次，
-  每次约 1 分钟。按当前价格估算约每月 4,320 分钟、约 8.64 美元，
-  在 GitHub Free 每月 12 美元的包含额度内（价格以 GitHub 账单页为准）。
-  如果改成每 5 分钟，约每月 17.28 美元，会超出免费额度；
-  账号没有付款方式时，额度用完后工作流会停跑。
-- GitHub 定时任务可能延迟或被丢弃，容量也可能在两次检查之间被抢完，
-  所以这套方案提高的是概率，不保证一定抢到。
+- OCI：规格与启动盘都在 Always Free 额度内时不收费。当前 A1 免费额度为
+  每月 1,500 OCPU 小时 + 9,000 GB 小时（约合持续运行 2 OCPU/12 GB），
+  旧教程的 4 OCPU/24 GB 已超额，PAYG 账号超额部分真实收费，禁止照抄。
+  AMD 免费额度最多 2 台 E2.1.Micro，本项目只抢 1 台。
+- 已加两层保护（2026-12-13 配置）：配额策略 `a1-hunter-quota`
+  把 compartment `a1-hunter` 的 A1 锁在 2 核/12 GB、块存储锁在 200 GB；
+  预算 `a1-hunter-budget` 每月 1 单位、实际/预测支出 1% 阈值邮件告警
+  （预算只是软提醒，不阻止消费）。
+- GitHub Actions：公开仓库分钟免费。改回私有仓库的话长循环会远超免费额度。
 
-## Pay As You Go 账号额外保护（重要）
+## 已配置的 OCI 资源（2026-12-13）
 
-PAYG 账号的容量和限额通常比纯免费账号宽松，抢到的概率更高，
-但超出 Always Free 额度的用量会真实收费。脚本的规格已经锁死，
-建议你再加两层保护：
-
-1. **预算告警（软提醒）**：Billing & Cost Management → Budgets → Create Budget，
-   月预算金额填 `1`（账号币种），范围选根 compartment；
-   再加两条告警规则：Actual Spend 和 Forecast Spend，
-   阈值都设为预算的 1%，收件人填你的邮箱。
-   预算只是发邮件提醒，不会阻止消费，也不是实时拦截。
-2. **Compartment 配额（硬上限）**：Governance & Administration →
-   Quotas，在根 compartment 新建配额策略，把专用 compartment 的
-   A1 和块存储锁在免费额度内：
-
-```text
-set compute-core quota standard-a1-core-count to 2 in compartment a1-hunter
-set compute-core quota standard-a1-core-regional-count to 2 in compartment a1-hunter
-set compute-memory quota standard-a1-memory-count to 12 in compartment a1-hunter
-set compute-memory quota standard-a1-memory-regional-count to 12 in compartment a1-hunter
-set block-storage quota total-storage-gb to 200 in compartment a1-hunter
-```
-
-配额名称以控制台 Quotas 页面的可用配额列表为准；如果某条语句被拒绝，
-先核对名称，不要为了省事把配额开大。配额只限制 `a1-hunter` compartment，
-账号里其他 compartment 的资源不在保护范围内，所以创建前仍要确认
-整个账号没有其他 A1 实例在共用免费额度。
-
-## 配置步骤
-
-### 1. 在甲骨文建专用 compartment 和网络
-
-1. 登录甲骨文控制台，确认右上角区域是 **Singapore（ap-singapore-1）**，
-   且这是账号的主区域（Home Region）。Always Free 实例只能在主区域创建。
-2. Identity & Security → Compartments，新建 compartment，名字用 `a1-hunter`。
-   记下它的 OCID。
-3. Networking → Virtual Cloud Networks，切换到 `a1-hunter` compartment，
-   用 VCN 向导（Start VCN Wizard → Create VCN with Internet Connectivity）
-   建一个带公网子网的 VCN。
-4. 打开公网子网的安全列表（Security List），把 SSH（22 端口）的来源
-   从 `0.0.0.0/0` 改成你自己的公网 IP `/32`。IP 会变的话，登录前再改。
-
-> 如果你已经有现成的 VCN / 公网子网，也可以不建新的：
-> 把 `OCI_COMPARTMENT_OCID` 设为实例要放的 compartment，
-> 把公网子网 OCID 填到 `OCI_SUBNET_OCID`，并按实际 compartment 名字改下面的策略。
-> 但专用 compartment 隔离更干净，推荐按上面做。
-
-### 2. 建专用 IAM 用户、组和策略
-
-在 Identity & Security → Domains → Default domain（老账号在 Identity 下）：
-
-1. 新建组 `a1-hunters`。
-2. 新建用户 `a1-hunter-bot`，加入 `a1-hunters` 组。
-   这个用户只用来跑脚本，不要给它控制台管理员权限。
-3. Identity & Security → Policies，在根 compartment 新建策略，
-   把下面语句整段粘贴进去（compartment 名字不同就改名字）：
+- Compartment `a1-hunter`；VCN `a1-vcn`（10.0.0.0/16）+ 公网子网
+  （10.0.0.0/24）+ Internet 网关 + 默认路由。账号原有 VCN 未动。
+- IAM 组 `a1-hunters`、专用用户 `a1-hunter-bot`、策略 `a1-hunter-policy`：
 
 ```text
 Allow group a1-hunters to manage instance-family in compartment a1-hunter
@@ -107,107 +85,90 @@ Allow group a1-hunters to inspect compartments in tenancy
 Allow group a1-hunters to inspect instance-family in tenancy
 ```
 
-说明：`manage compute-capacity-reports` 名字看起来大，但它只对应
-“创建容量报告”这一个只读性质的接口；`inspect instance-family in tenancy`
-是让脚本能检查根 compartment 是否已有 A1，避免共用额度超额。
+- 配额策略 `a1-hunter-quota`（根 compartment）：
 
-4. 打开用户 `a1-hunter-bot` 的详情，Resources → API Keys → Add API Key →
-   Generate API Key Pair，下载私钥 `.pem` 文件并妥善保存，
-   然后点 Add。页面会给出配置预览，里面有 `user`、`fingerprint`、
-   `tenancy`、`region` 四个值，后面填 Secrets 要用。
-
-### 3. 准备 SSH 公钥
-
-在你自己的电脑上生成一对 SSH 密钥（已有可跳过）：
-
-```bash
-ssh-keygen -t ed25519 -f ~/.ssh/oci_a1 -C "oci-a1-sg"
-cat ~/.ssh/oci_a1.pub
+```text
+set compute-core quota standard-a1-core-count to 2 in compartment a1-hunter
+set compute-core quota standard-a1-core-regional-count to 2 in compartment a1-hunter
+set compute-memory quota standard-a1-memory-count to 12 in compartment a1-hunter
+set compute-memory quota standard-a1-memory-regional-count to 12 in compartment a1-hunter
+set block-storage quota total-storage-gb to 200 in compartment a1-hunter
 ```
 
-把输出的那一行公钥填到 GitHub Secret `OCI_SSH_PUBLIC_KEY`。
-私钥 `~/.ssh/oci_a1` 留在你电脑上，不要上传到任何地方。
+- SSH 入站当前对 `0.0.0.0/0` 开放（临时状态）：抢到后首次登录前，
+  把公网子网安全列表来源收紧到 Kenny 的公网 IP `/32`。
 
-### 4. 建 GitHub 私有仓库并上传文件
-
-1. 在 GitHub 新建仓库，选 **Private**，不要勾选初始化 README。
-2. 把本文件夹里的全部文件上传到仓库根目录，包括隐藏的 `.github` 文件夹。
-   网页上传容易漏掉 `.github`，更稳妥的是用 git：
-
-```bash
-cd oci-a1-hunter
-git init
-git add .
-git commit -m "OCI A1 hunter"
-git branch -M main
-git remote add origin https://github.com/<你的用户名>/<仓库名>.git
-git push -u origin main
-```
-
-3. 定时工作流只在默认分支上运行，确保 `hunt.yml` 在 `main` 分支。
-
-### 5. 填 GitHub Secrets
-
-仓库 → Settings → Secrets and variables → Actions → New repository secret，
-逐个添加：
+## GitHub Secrets（已填齐）
 
 | Secret | 必填 | 内容 |
 | --- | --- | --- |
-| `OCI_TENANCY_OCID` | 是 | 配置预览里的 `tenancy` |
-| `OCI_USER_OCID` | 是 | 配置预览里的 `user`（专用用户） |
-| `OCI_FINGERPRINT` | 是 | 配置预览里的 `fingerprint` |
-| `OCI_PRIVATE_KEY_PEM` | 是 | 下载的 `.pem` 私钥全文，含 BEGIN/END 行 |
+| `OCI_TENANCY_OCID` | 是 | Tenancy OCID |
+| `OCI_USER_OCID` | 是 | 专用用户 `a1-hunter-bot` 的 OCID |
+| `OCI_FINGERPRINT` | 是 | API 密钥指纹 |
+| `OCI_API_KEY` | 是 | API 私钥全文（Kenny 本人填入；工作流映射为脚本的 `OCI_PRIVATE_KEY_PEM`） |
 | `OCI_COMPARTMENT_OCID` | 是 | `a1-hunter` compartment 的 OCID |
-| `OCI_SSH_PUBLIC_KEY` | 是 | 上一步的 SSH 公钥（一行） |
-| `OCI_SUBNET_OCID` | 否 | 多个公网子网时指定用哪个；只有一个可不填 |
-| `OCI_IMAGE_OCID` | 否 | 指定镜像时填；不填则自动选最新 Ubuntu 24.04 ARM |
-| `OCI_AVAILABILITY_DOMAIN` | 否 | 一般不填，脚本自动查询 |
+| `OCI_SSH_PUBLIC_KEY` | 是 | SSH 公钥（一行，Ed25519；私钥在 Kenny 手机上） |
+| `OCI_SUBNET_OCID` | 否 | 多个公网子网时指定；当前自动选用唯一公网子网 |
+| `OCI_IMAGE_OCID` / `OCI_AMD_IMAGE_OCID` | 否 | 指定 A1 / AMD 镜像；当前自动选最新 Ubuntu 24.04 |
+| `OCI_AVAILABILITY_DOMAIN` | 否 | 当前自动查询（新加坡只有一个可用域） |
 
-### 6. 先手动 Dry Run，再启用
+## 日常运维
 
-1. 仓库 → Actions → OCI A1 Hunter (Singapore) → Run workflow，
-   `dry_run` 保持 `true`，运行。
-2. 打开这次运行的日志，确认鉴权、可用域、子网、镜像都正常，
-   容量报告显示 `OUT_OF_HOST_CAPACITY` 是正常情况，说明还没放量。
-3. Dry run 通过后，什么都不用做：定时任务会每 10 分钟自动检查，
-   有货时直接创建。想立刻试一次，也可以手动运行并把 `dry_run` 改为 `false`。
+- 看进度：Actions 页看最新一轮是否在跑、编号和开始时间；
+  Issues 页看是否有抢到通知。只看 Issue 不够——没通知也可能是链条断了。
+- 改代码：本地先跑测试全过 → 推送 → 手动跑一轮 dry run 验证 →
+  手动派发 `dry_run=false` 正式轮（会取消正在跑的旧轮，属正常）→
+  确认新轮在跑。
+- 链条断了（最近一轮结束超过约 70 分钟且无新运行）：手动 Run workflow，
+  `dry_run=false`，重新启动链条。
+- 状态约定：`no_capacity` / `rate_limited` 自动派发下一轮；
+  非容量错误写入运行摘要并保持链条存活，一台失败不拖死另一台。
 
-### 7. 抢到之后立刻做
+## 抢齐之后立刻做
 
-脚本成功后会创建 GitHub Issue 并停用定时工作流，你会收到邮件通知。
-然后请立即：
+1. OCI 控制台确认两台实例 Running，记下公网 IP，
+   `ssh ubuntu@<公网IP>` 登录验证。
+2. A1 若是 1 OCPU/6 GB：扩容到 2/12 前确认容量情况
+   （停机改规格、重启需容量，没容量会停着等），挑时机操作。
+3. SSH 入站来源收紧到 Kenny 公网 IP `/32`。
+4. 删除 GitHub Secret `OCI_API_KEY`；删除 OCI 专用用户
+   `a1-hunter-bot` 的 API 密钥。
+5. 检查 Always Free 用量与账单，确认无超额。
+6. 停用 Muse 侧每小时检查与每日汇报；仓库改回 Private 或归档由 Kenny 决定。
 
-1. 删除 GitHub Secret `OCI_PRIVATE_KEY_PEM`（其余 Secrets 也可一并删）。
-2. 到甲骨文控制台删除用户 `a1-hunter-bot` 的 API 密钥。
-3. SSH 登录验证：`ssh -i ~/.ssh/oci_a1 ubuntu@<公网IP>`。
-4. 到 Billing / Cost Analysis 核对用量，确认在 Always Free 额度内。
-5. 给系统打补丁，确认 SSH 来源 IP 限制仍然有效。
+注意：Always Free 闲置实例可能被甲骨文回收，重要数据另行备份；
+不要用假负载骗闲置检测。若到 2027-01-13 仍未抢齐，
+报告并建议轮换 API 密钥或重新评估。
 
-注意：Always Free 闲置实例可能被甲骨文回收，重要数据请另行备份；
-如果长期不用又怕回收，可以考虑升级 Pay As You Go，但那会改变收费规则，
-请先想清楚再决定，不要用假负载去骗闲置检测。
+## 常见情况
 
-如果 30 天还没抢到，建议轮换一次 API 密钥（删旧建新、更新 Secret），
-或者停下来重新评估是否继续。
-
-## 常见报错
-
-| 日志 | 含义 | 处理 |
+| 现象 | 含义 | 处理 |
 | --- | --- | --- |
 | 容量报告 `OUT_OF_HOST_CAPACITY` | 还没放量 | 正常，继续等 |
-| 创建时 `Out of host capacity` | 容量被别人抢先 | 正常，下次继续 |
-| `NotAuthorizedOrNotFound` | 权限或资源归属问题 | 检查策略语句、compartment 名字、子网是否在目标 compartment |
-| `LimitExceeded` | 服务限额不足 | 到控制台 Limits 查看 A1 限额；免费账号限额可能为 0，需要申请或升级 |
-| 鉴权失败 / 401 | 密钥不匹配 | 检查 user OCID、fingerprint、私钥是否为同一把 |
-| 多个公网子网无法判断 | 自动选择不唯一 | 把选定的子网 OCID 填到 `OCI_SUBNET_OCID` |
-| 找不到 ARM 镜像 | 镜像版本不对 | 检查工作流里的系统版本，或填 `OCI_IMAGE_OCID` |
-| GitHub 额度用完停跑 | 私有仓库分钟数耗尽 | 等下个账期，或降低频率，或加付款方式 |
+| 报告 AVAILABLE 但创建 Out of host capacity | 容量被抢先或报告不准 | 正常，下次继续，不要报喜 |
+| AMD 无容量 | 新加坡连小机器也紧 | 正常，三规格一起继续蹲 |
+| `NotAuthorizedOrNotFound` | 权限或资源归属问题 | 检查策略语句、compartment、子网归属 |
+| `LimitExceeded` | 服务限额不足 | 控制台 Limits 查 A1/AMD 限额 |
+| 鉴权失败 / 401 | 密钥不匹配 | 检查 user OCID、fingerprint、私钥是否同一把 |
+| 运行摘要出现非容量错误 | 创建被拒（权限/限额等） | 链条会继续重试；持续出现需排查 |
+| 超过约 70 分钟无运行 | 自触发链条断了 | 手动派发 `dry_run=false` 重启链条 |
 
 ## 本地测试
 
 ```bash
-python3 -m unittest -v test_hunt.py
+python3 -m unittest test_hunt.py
 ```
 
-测试覆盖签名、容量判断、防重复、子网/镜像选择和完整的模拟运行流程，
+12 项测试覆盖 OCI 签名验签、容量判断、防重复、子网/镜像选择、
+A1 降级到 1核6G、AMD 独立抢机与两台齐停的完整模拟流程，
 不需要真实甲骨文账号。
+
+## 时间线
+
+- 2026-12-13：建专用 compartment/VCN/IAM/配额/预算，脚本上线，
+  dry run 通过；首次真实创建 Out of host capacity。
+- 2026-12-14：发现 GitHub 定时触发大量丢弃；仓库改 Public + 长循环，
+  晚间再改为工作流自触发链条，每小时定时作备份；Kenny 授权 full access。
+- 2026-12-15：自触发链实测连续接续无断档。
+- 2026-12-16：加抢 1 台 AMD；A1 增加 1核6G 降级档；
+  每天 18:00 进度汇报；加入 AGENTS.md 立规矩。
