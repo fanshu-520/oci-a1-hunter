@@ -119,22 +119,30 @@ def make_cfg():
 
 
 class FakeClient:
-    def __init__(self, capacity="OUT_OF_HOST_CAPACITY", existing=False):
+    def __init__(self, capacity="OUT_OF_HOST_CAPACITY", existing=False,
+                 amd_capacity=None, existing_amd=False):
         self.capacity = capacity
+        self.amd_capacity = capacity if amd_capacity is None else amd_capacity
         self.existing = existing
+        self.existing_amd = existing_amd
         self.launch_bodies = []
 
     def list_all(self, host, path, query=None):
         if path.endswith("/instances"):
+            found = []
             if self.existing:
-                return [
-                    {
-                        "shape": hunt.SHAPE,
-                        "displayName": "kenny-a1-sg",
-                        "lifecycleState": "RUNNING",
-                    }
-                ]
-            return []
+                found.append({
+                    "shape": hunt.SHAPE,
+                    "displayName": "kenny-a1-sg",
+                    "lifecycleState": "RUNNING",
+                })
+            if self.existing_amd:
+                found.append({
+                    "shape": hunt.AMD_SHAPE,
+                    "displayName": "kenny-amd-sg",
+                    "lifecycleState": "RUNNING",
+                })
+            return found
         if path.endswith("/availabilityDomains"):
             return [{"name": "AbCd:AP-SINGAPORE-1-AD-1"}]
         if path.endswith("/subnets"):
@@ -147,13 +155,17 @@ class FakeClient:
                 }
             ]
         if path.endswith("/images"):
-            return [
-                {
-                    "id": "ocid1.image.oc1.ap-singapore-1.test",
-                    "displayName": "Canonical-Ubuntu-24.04-aarch64-2026.01.01-0",
+            if (query or {}).get("shape") == hunt.AMD_SHAPE:
+                return [{
+                    "id": "ocid1.image.oc1.ap-singapore-1.x86",
+                    "displayName": "Canonical-Ubuntu-24.04-2026.01.01-0",
                     "lifecycleState": "AVAILABLE",
-                }
-            ]
+                }]
+            return [{
+                "id": "ocid1.image.oc1.ap-singapore-1.test",
+                "displayName": "Canonical-Ubuntu-24.04-aarch64-2026.01.01-0",
+                "lifecycleState": "AVAILABLE",
+            }]
         if path.endswith("/bootVolumes"):
             return []
         if path.endswith("/vnicAttachments"):
@@ -162,13 +174,15 @@ class FakeClient:
 
     def request(self, method, host, path, query=None, body=None, extra_headers=None):
         if path.endswith("/computeCapacityReports"):
+            shape = body["shapeAvailabilities"][0]["instanceShape"]
+            cap = self.amd_capacity if shape == hunt.AMD_SHAPE else self.capacity
             return (
                 200,
                 {
                     "shapeAvailabilities": [
                         {
-                            "availabilityStatus": self.capacity,
-                            "availableCount": 1 if self.capacity == "AVAILABLE" else 0,
+                            "availabilityStatus": cap,
+                            "availableCount": 1 if cap == "AVAILABLE" else 0,
                         }
                     ]
                 },
@@ -193,20 +207,39 @@ class RunFlowTest(unittest.TestCase):
         self.assertEqual(hunt.run(client, make_cfg()), 0)
         self.assertEqual(client.launch_bodies, [])
 
-    def test_existing_instance_does_not_launch(self):
-        client = FakeClient(existing=True)
+    def test_existing_both_does_not_launch(self):
+        client = FakeClient(existing=True, existing_amd=True)
         self.assertEqual(hunt.run(client, make_cfg()), 0)
         self.assertEqual(client.launch_bodies, [])
 
-    def test_available_capacity_launches_fixed_free_shape(self):
+    def test_available_capacity_launches_both_free_shapes(self):
         client = FakeClient(capacity="AVAILABLE")
         self.assertEqual(hunt.run(client, make_cfg()), 0)
-        self.assertEqual(len(client.launch_bodies), 1)
+        self.assertEqual(len(client.launch_bodies), 2)
         body = client.launch_bodies[0]
         self.assertEqual(body["shape"], "VM.Standard.A1.Flex")
         self.assertEqual(body["shapeConfig"], {"ocpus": 2, "memoryInGBs": 12})
         self.assertEqual(body["sourceDetails"]["bootVolumeSizeInGBs"], 50)
         self.assertTrue(body["createVnicDetails"]["assignPublicIp"])
+        amd = client.launch_bodies[1]
+        self.assertEqual(amd["shape"], "VM.Standard.E2.1.Micro")
+        self.assertEqual(amd["displayName"], "kenny-amd-sg")
+        self.assertNotIn("shapeConfig", amd)
+        self.assertEqual(amd["sourceDetails"]["imageId"], "ocid1.image.oc1.ap-singapore-1.x86")
+
+    def test_amd_only_capacity_launches_amd_and_keeps_hunting_a1(self):
+        client = FakeClient(capacity="OUT_OF_HOST_CAPACITY", amd_capacity="AVAILABLE")
+        self.assertEqual(hunt.run(client, make_cfg()), 0)
+        self.assertEqual(len(client.launch_bodies), 1)
+        self.assertEqual(client.launch_bodies[0]["shape"], "VM.Standard.E2.1.Micro")
+        self.assertEqual(hunt.LAST_STATUS, "no_capacity")
+
+    def test_existing_amd_still_hunts_a1(self):
+        client = FakeClient(capacity="AVAILABLE", existing_amd=True)
+        self.assertEqual(hunt.run(client, make_cfg()), 0)
+        self.assertEqual(len(client.launch_bodies), 1)
+        self.assertEqual(client.launch_bodies[0]["shape"], "VM.Standard.A1.Flex")
+        self.assertEqual(hunt.LAST_STATUS, "launched")
 
 
 if __name__ == "__main__":
