@@ -70,6 +70,9 @@ jobs:
         if: (github.event_name == 'workflow_dispatch' && inputs.dry_run) || steps.workflow.outputs.active == 'true'
         env:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          # A1 already grabbed (1 OCPU/6 GB); Kenny paused A1 checks on
+         # 2026-12-16. Only AMD is hunted until this is set back to true.
+          HUNT_A1: "false"
           HUNT_LOOP_MINUTES: "50"
           HUNT_RETRY_SECONDS: "120"
           HUNT_RESERVED_STORAGE_GBS: ${{ vars.HUNT_RESERVED_STORAGE_GBS }}
