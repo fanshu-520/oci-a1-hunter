@@ -40,6 +40,9 @@ AMD_DISPLAY_NAME = (
     os.environ.get("OCI_AMD_DISPLAY_NAME", "kenny-amd-sg").strip() or "kenny-amd-sg"
 )
 HUNT_AMD = os.environ.get("HUNT_AMD", "true").strip().lower() not in {"0", "false", "no"}
+# Kenny paused A1 hunting on 2026-12-16 after grabbing 1 OCPU/6 GB;
+# the workflow sets HUNT_A1=false so only AMD is checked/created.
+HUNT_A1 = os.environ.get("HUNT_A1", "true").strip().lower() not in {"0", "false", "no"}
 OS_NAME = os.environ.get("OCI_OS_NAME", "Canonical Ubuntu").strip() or "Canonical Ubuntu"
 OS_VERSION = os.environ.get("OCI_OS_VERSION", "24.04").strip() or "24.04"
 DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in {"1", "true", "yes"}
@@ -526,7 +529,8 @@ def disable_workflow() -> bool:
 def main() -> int:
     cfg = load_config()
     print(
-        f"区域 {REGION}，A1 {SHAPE} {OCPUS} OCPU / {MEMORY_GBS} GB"
+        f"区域 {REGION}"
+        + (f"，A1 {SHAPE} {OCPUS} OCPU / {MEMORY_GBS} GB" if HUNT_A1 else "，A1 已暂停检测")
         + (f"，AMD {AMD_SHAPE} 1/8 OCPU / 1 GB" if HUNT_AMD else "")
         + f"，启动盘各 {BOOT_VOLUME_GBS} GB"
     )
@@ -901,7 +905,11 @@ def run(client: OciClient, cfg: Config) -> int:
         status = "rate_limited" if client.retry_after else "retry"
         return finish("dry_run_incomplete" if DRY_RUN else status, [str(exc)])
 
-    found = {SHAPE: existing_a1(instances)}
+    if not HUNT_A1 and not HUNT_AMD:
+        raise HuntError("HUNT_A1 与 HUNT_AMD 不能同时关闭")
+    found = {}
+    if HUNT_A1:
+        found[SHAPE] = existing_a1(instances)
     if HUNT_AMD:
         found[AMD_SHAPE] = existing_amd(instances)
     states = {}
@@ -913,7 +921,7 @@ def run(client: OciClient, cfg: Config) -> int:
                 return finish("dry_run_incomplete" if DRY_RUN else "rate_limited", [str(exc)])
             lines.append(f"{LABELS[shape]}：{exc}")
             states[shape] = "pending"
-    if HUNT_AMD and found[SHAPE] and found[AMD_SHAPE]:
+    if HUNT_A1 and HUNT_AMD and found[SHAPE] and found[AMD_SHAPE]:
         if {i.get("id") for i in found[SHAPE]} & {i.get("id") for i in found[AMD_SHAPE]}:
             states = dict.fromkeys(found, "conflict")
     complete = HUNT_AMD and all(s == "ready" for s in states.values())
@@ -970,7 +978,7 @@ def run(client: OciClient, cfg: Config) -> int:
             return finish("already_exists", lines + ["目标均为 RUNNING，已停用工作流"])
         lines.append("停用未确认，将重试")
         errors = True
-    if not HUNT_AMD and states[SHAPE] == "ready" and notices_ok:
+    if HUNT_A1 and not HUNT_AMD and states[SHAPE] == "ready" and notices_ok:
         return finish("a1_ready", lines + ["AMD 已禁用，保留工作流"])
     if client.retry_after:
         return finish("rate_limited", lines)

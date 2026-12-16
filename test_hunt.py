@@ -294,6 +294,21 @@ class RunFlowTest(unittest.TestCase):
         self.disable.assert_not_called()
 
 
+    def test_paused_a1_only_hunts_amd(self):
+        with patch.object(hunt, "HUNT_A1", False):
+            client = FakeClient(capacity="AVAILABLE", amd_capacity="AVAILABLE", existing=True)
+            self.assertEqual(hunt.run(client, make_cfg()), 0)
+            self.assertEqual(len(client.launch_bodies), 1)
+            self.assertEqual(client.launch_bodies[0]["shape"], "VM.Standard.E2.1.Micro")
+            self.disable.assert_not_called()
+
+    def test_paused_a1_amd_ready_finishes(self):
+        with patch.object(hunt, "HUNT_A1", False):
+            client = FakeClient(existing=True, existing_amd=True)
+            self.assertEqual(hunt.run(client, make_cfg()), 0)
+            self.assertEqual(client.launch_bodies, [])
+            self.disable.assert_called_once()
+
     def test_only_two_confirmed_distinct_running_instances_finish(self):
         client = FakeClient(capacity="AVAILABLE")
         hunt.run(client, make_cfg())
