@@ -39,6 +39,15 @@ def bot_issue(issue: dict) -> bool:
     return "pull_request" not in issue and (issue.get("user") or {}).get("login") == "github-actions[bot]"
 
 
+def open_bot_issue(api, path: str, number: int) -> dict:
+    """A stale listing alone must never turn a pending request back into an idle one."""
+    status, issue = api("GET", f"{path}/{number}")
+    if (status != 200 or not isinstance(issue, dict) or issue.get("number") != number
+            or issue.get("state") != "open" or not bot_issue(issue)):
+        raise HuntError("无法核实机器人记录，暂停本次提交")
+    return issue
+
+
 def bot_history(api, path: str) -> Iterator[dict]:
     """Read bot-authored notifications, including closed ones. Fail on truncation."""
     for page in range(1, 21):

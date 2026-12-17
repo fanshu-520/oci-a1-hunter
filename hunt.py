@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import math
 import os
+import random
 import re
 import tempfile
 import time
@@ -18,12 +20,12 @@ import urllib.parse
 from pathlib import Path
 
 from hunter import resize
-from hunter.github import bot_history, bot_issue, find_marker, github_api
+from hunter.github import bot_history, bot_issue, find_marker, github_api, open_bot_issue
 from hunter.oci import (
     A1_TIERS, AMD_DISPLAY_NAME, AMD_SHAPE, BOOT_VOLUME_GBS, DISPLAY_NAME, IAAS_HOST,
     IDENTITY_HOST, LABELS, MEMORY_GBS, OCPUS, REGION, RETRY_SECONDS, SHAPE, TARGETS,
     Config, HuntError, LaunchRecord, OciClient, capacity_report, check_root_a1, classify,
-    describe_error, existing_a1, existing_amd, inventory, is_capacity_error, throttled,
+    describe_error, existing_a1, existing_amd, inventory, is_capacity_error, is_quota_error, throttled,
 )
 
 HUNT_AMD = os.environ.get("HUNT_AMD", "true").strip().lower() in {"1", "true", "yes"}
@@ -42,6 +44,8 @@ CAPACITY_PRECHECK = os.environ.get("OCI_CAPACITY_PRECHECK", "true").strip().lowe
 LOOP_MINUTES = float(os.environ.get("HUNT_LOOP_MINUTES", "0") or 0)
 TARGET_GAP_SECONDS = 5
 AMD_READY = "<!-- oci-a1-hunter:ready-AMD -->"
+AMD_QUOTA = "<!-- oci-a1-hunter:quota-AMD -->"
+RETRY_UNTIL = re.compile(r"<!-- oci-a1-hunter:retry-until:([0-9]{1,12}) -->")
 NOTICE_MARKERS = re.compile(r"<!-- oci-a1-hunter:(?:resized-4x24:)?[a-f0-9]{64} -->")
 LAST_STATUS = ""
 
@@ -279,6 +283,29 @@ def disable_workflow() -> bool:
     return True
 
 
+def retry_delay(retry_after: int, consecutive: int) -> int:
+    """Jitter the normal interval. Only the local exponential factor is capped."""
+    base = max(1, RETRY_SECONDS)
+    jitter = random.randint(0, base // 2)
+    backoff = min(600, base * 2 ** min(3, max(0, consecutive - 1)))
+    return max(base + jitter, backoff, retry_after)
+
+
+def defer_next_runner(seconds: int) -> None:
+    """Carry an unusually long Retry-After across both scheduled and dispatched jobs."""
+    require_live_writer()
+    deadline = math.ceil(time.time() + seconds)
+    marker = f"<!-- oci-a1-hunter:retry-until:{deadline} -->"
+    path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues"
+    code, issue = github_api("POST", path, {
+        "title": "OCI 限流，等待后自动恢复",
+        "body": f"两个目标均已暂停，请保留此记录。等待期结束后脚本会自动关闭。\n\n{marker}",
+    })
+    if (code != 201 or not isinstance(issue, dict) or not bot_issue(issue)
+            or issue.get("state") != "open" or marker not in (issue.get("body") or "")):
+        raise HuntError("无法保存 OCI 限流截止时间，停止自动续派")
+
+
 def main() -> int:
     cfg = load_config()
     print(
@@ -298,20 +325,26 @@ def main() -> int:
         client = OciClient(cfg, key_path)
         deadline = time.monotonic() + LOOP_MINUTES * 60
         attempt = 0
+        consecutive = 0
         while True:
             attempt += 1
             result = run(client, cfg)
             remaining = deadline - time.monotonic()
             if DRY_RUN or LAST_STATUS not in RETRY_STATES:
                 return result
-            wait = max(1, RETRY_SECONDS, client.retry_after)
+            consecutive = consecutive + 1 if client.retry_after else 0
+            wait = retry_delay(client.retry_after, consecutive)
             if remaining < wait:
-                # Never shorten a requested cooldown just to squeeze in one more POST.
-                if client.retry_after:
-                    time.sleep(min(client.retry_after, max(0, remaining) + 300))
                 if not persist_holds(client):
                     set_output("status", "hold_failed")
                     raise HuntError("无法保存待核实提醒，停止自派发，请立即检查实例及 Issues 权限")
+                # Keep the writer lock while waiting, even at the workflow boundary.
+                # Leave headroom under the 65-minute runner timeout.
+                if LOOP_MINUTES > 0:
+                    budget = max(0, remaining) + 600
+                    if wait > budget and not client.retry_until:
+                        defer_next_runner(wait)
+                    time.sleep(min(wait, budget))
                 return result
             print(f"第 {attempt} 次检查：{LAST_STATUS}，{wait} 秒后复查。", flush=True)
             time.sleep(wait)
@@ -420,14 +453,17 @@ def launch_instance(
         )
     except (HuntError, OSError, http.client.HTTPException):
         return "uncertain", {}
+    print(f"{LABELS[shape]} 创建响应：{describe_error(status, data)}")
     if status == 429:
         return "throttled", headers
     if (status in (200, 201) and isinstance(data, dict)
             and isinstance(data.get("id"), str) and data["id"].strip()):
         return "accepted", data
-    if status >= 400 and is_capacity_error(status, data):
+    if shape == AMD_SHAPE and not HUNT_A1 and is_quota_error(status, data):
+        return "quota_paused", {}
+    if is_capacity_error(status, data):
         return "no_capacity", {}
-    if status >= 500 or status == 408 or status < 400:
+    if status >= 500 or status in (408, 409) or status < 400:
         return "uncertain", {"status": status}
     return "rejected", {"error": describe_error(status, data)}
 
@@ -475,11 +511,28 @@ def read_holds(client: OciClient, notices: set[str]) -> dict[str, LaunchRecord]:
         if markers and (AMD_READY in body or f"- 规格：`{AMD_SHAPE}`" in body):
             notices.add(AMD_READY)
         if issue.get("state") != "closed":
+            pause = RETRY_UNTIL.search(body)
+            if pause:
+                until = int(pause[1])
+                if until > time.time():
+                    client.retry_until = max(client.retry_until, until)
+                elif not DRY_RUN:
+                    require_live_writer()
+                    github_api("PATCH", f"{path}/{issue['number']}", {"state": "closed"})
+            if AMD_QUOTA in body:
+                notices.add(AMD_QUOTA)
             issues.append(issue)
     # A damaged resize record blocks A1 writes and shutdown, not the AMD hunt.
     try:
         current = resize.read_record(issues)
         previous = client.resize_record
+        if current and not DRY_RUN and resize.mode() == "apply":
+            item = open_bot_issue(github_api, path, current.number)
+            if resize.read_record([item]) != current:
+                raise HuntError("扩容记录与列表不同，等待同步后复查")
+            if (previous and previous.state == "pending" and current.state == "idle"
+                    and current.timestamp <= previous.timestamp):
+                raise HuntError("不能用旧记录覆盖未核实的扩容请求")
         if previous and not current:
             status, item = github_api("GET", f"{path}/{previous.number}")
             if status != 200 or not isinstance(item, dict) or item.get("state") != "closed":
@@ -526,7 +579,7 @@ def refresh_holds(client: OciClient) -> set[str]:
     return notices
 
 
-def write_record(client: OciClient, shape: str, *, active: bool) -> bool:
+def write_record(client: OciClient, shape: str, *, active: bool, outcome: str = "") -> bool:
     """Reuse one bot issue per shape. Never publish request tokens or OCIDs."""
     if not os.environ.get("GITHUB_ACTIONS"):
         return True
@@ -541,13 +594,23 @@ def write_record(client: OciClient, shape: str, *, active: bool) -> bool:
         if shape in client.known_ids:
             digest = hashlib.sha256(client.known_ids[shape].encode()).hexdigest()
             body += f"\n<!-- oci-a1-hunter:id-{digest} -->"
+    elif outcome == "quota_paused":
+        title = "AMD 创建因配额或服务限制暂停"
+        body = ("请检查 OCI 配额与服务限制，核实没有在途创建。解决后关闭本提醒即可恢复。\n\n"
+                + idle_marker(shape) + "\n" + AMD_QUOTA)
     else:
         title = f"{LABELS[shape]} 创建记录 · 等待下一次尝试"
-        body = "上次请求未创建实例，后续尝试会更新本记录。\n\n" + idle_marker(shape)
+        reason = {"no_capacity": "OCI 返回主机容量不足。", "throttled": "OCI 限流（HTTP 429）。"}
+        body = reason.get(outcome, "") + "上次请求未创建实例，后续尝试会更新本记录。\n\n" + idle_marker(shape)
 
     path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues"
     payload = {"title": title, "body": body}
     if number:
+        if active and not record:
+            current = open_bot_issue(github_api, path, number)
+            saved = current.get("body") or ""
+            if idle_marker(shape) not in saved or hold_marker(shape) in saved or AMD_QUOTA in saved:
+                raise HuntError("创建记录已变化，暂停本次提交")
         status, issue = github_api("PATCH", f"{path}/{number}", dict(payload, state="open"))
         expected = 200
     else:
@@ -636,10 +699,12 @@ def attempt_target(client: OciClient, cfg: Config, shape: str, ad: str, subnet: 
     image, _ = discover_image(client, cfg, shape, "arm" if arm else "x86", override)
     tiers = [{"ocpus": n, "memoryInGBs": mem} for n, mem in A1_TIERS] if arm else [None]
     for size in tiers:
-        cap = capacity_status(client, cfg, ad, shape, size)
-        print(f"{LABELS[shape]} {size or ''} 容量预检：{cap}")
-        if DRY_RUN or cap == "no_capacity":
-            continue
+        # Keep report-based diagnostics and the historical two-tier launch path.
+        if DRY_RUN or HUNT_A1 or arm:
+            cap = capacity_status(client, cfg, ad, shape, size)
+            print(f"{LABELS[shape]} {size or ''} 容量预检：{cap}")
+            if DRY_RUN or cap == "no_capacity":
+                continue
         require_live_writer()
         # The initial snapshot may be stale after prechecks or a failed full-size launch.
         existing = existing_a1 if arm else existing_amd
@@ -651,8 +716,8 @@ def attempt_target(client: OciClient, cfg: Config, shape: str, ad: str, subnet: 
             raise HuntError("无法保存待核实提醒，本次未提交创建请求")
         client.pending.add(shape)
         outcome, data = launch_instance(client, cfg, ad, subnet, image, shape, TARGETS[shape], size)
-        if outcome in {"no_capacity", "rejected", "throttled"}:
-            if write_record(client, shape, active=False):
+        if outcome in {"no_capacity", "rejected", "throttled", "quota_paused"}:
+            if write_record(client, shape, active=False, outcome=outcome):
                 client.pending.discard(shape)
             else:
                 write_summary(f"{LABELS[shape]} 请求已被拒绝，无法解除待核实提醒，请核对。")
@@ -662,6 +727,8 @@ def attempt_target(client: OciClient, cfg: Config, shape: str, ad: str, subnet: 
                 raise HuntError(f"创建失败：{data['error']}")
             if shape in client.pending:
                 return "pending"
+            if outcome == "quota_paused":
+                return outcome
             continue
         if outcome == "accepted":
             client.known_ids[shape] = data["id"]
@@ -717,6 +784,9 @@ def run_resize(client: OciClient, cfg: Config, instances: list[dict], amd_id: st
         if DRY_RUN:
             result = "dry_run_ok" if status in ("resize_plan", "resized") else "dry_run_incomplete"
             return finish(result, lines + ["未创建或修改实例"])
+        if amd_id is None and AMD_QUOTA in notices:
+            overall = status if status in RETRY_STATES else "quota_paused"
+            return finish(overall, lines + ["AMD 配额暂停，仍会复查原 A1"])
         if amd_id is None:
             # Only the combined result controls the loop and the next workflow dispatch.
             overall = status if status in RETRY_STATES else "no_capacity"
@@ -742,11 +812,16 @@ def run(client: OciClient, cfg: Config) -> int:
     if resizing and (HUNT_A1 or not HUNT_AMD):
         raise HuntError("扩容模式必须关闭 A1 新建并启用 AMD")
     client.retry_after = 0
+    client.retry_until = 0
     client.resize_problem = ""
     lines = [] if HUNT_A1 else [f"A1 新建已暂停，扩容模式 {mode}"]
     try:
-        instances = inventory(client, cfg)
         notices = refresh_holds(client)
+        if client.retry_until:
+            client.retry_after = max(1, math.ceil(client.retry_until - time.time()))
+            return finish("dry_run_incomplete" if DRY_RUN else "rate_limited",
+                          ["上轮收到 OCI 限流，等待 Retry-After 到期"])
+        instances = inventory(client, cfg)
     except HuntError as exc:
         status = "rate_limited" if client.retry_after else "retry"
         return finish("dry_run_incomplete" if DRY_RUN else status, [str(exc)])
@@ -774,6 +849,8 @@ def run(client: OciClient, cfg: Config) -> int:
     if states.get(AMD_SHAPE) == "missing" and AMD_READY in notices:
         return finish("dry_run_incomplete" if DRY_RUN else "resize_review",
                       lines + ["AMD 曾就绪但当前清单缺失，请人工核对，禁止补建"])
+    if not DRY_RUN and states.get(AMD_SHAPE) == "missing" and AMD_QUOTA in notices:
+        states[AMD_SHAPE] = "quota_paused"
     if HUNT_A1 and HUNT_AMD and found[SHAPE] and found[AMD_SHAPE]:
         if {i.get("id") for i in found[SHAPE]} & {i.get("id") for i in found[AMD_SHAPE]}:
             states = dict.fromkeys(found, "conflict")
@@ -853,7 +930,9 @@ def run(client: OciClient, cfg: Config) -> int:
         amd_state = states[AMD_SHAPE]
         if amd_state == "ready":
             return run_resize(client, cfg, instances, found[AMD_SHAPE][0]["id"], notices, lines)
-        if amd_state == "no_capacity" or (DRY_RUN and amd_state == "checked"):
+        if amd_state == "quota_paused":
+            notices.add(AMD_QUOTA)
+        if amd_state in ("no_capacity", "quota_paused") or (DRY_RUN and amd_state == "checked"):
             return run_resize(client, cfg, instances, None, notices, lines)
     if DRY_RUN:
         for shape in client.holds:
@@ -873,6 +952,8 @@ def run(client: OciClient, cfg: Config) -> int:
         return finish("rate_limited", lines)
     if errors:
         return finish("retry", lines)
+    if "quota_paused" in states.values():
+        return finish("quota_paused", lines)
     return finish("pending" if "pending" in states.values() else "no_capacity", lines)
 
 

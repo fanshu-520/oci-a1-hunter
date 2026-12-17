@@ -63,7 +63,7 @@ class ResizeTest(unittest.TestCase):
         self.client = Cloud()
         self.issues = {2: self.issue(2, hunt.ready_marker(original()["id"]), "closed")}
         self.ref = "head"
-        self.fail = ""
+        self.fail_payload = ""
         self.disabled = False
         self.api = self.enterContext(patch.object(hunt, "github_api", side_effect=self.github))
 
@@ -82,11 +82,11 @@ class ResizeTest(unittest.TestCase):
             return 200, self.issues[int(path.split("/")[-1])]
         if method == "PUT":
             self.assertTrue(path.endswith("/hunt.yml/disable"))
-            if self.fail == "disable":
+            if self.fail_payload == "disable":
                 return 503, {}
             self.disabled = True
             return 204, {}
-        if self.fail and self.fail in str(payload):
+        if self.fail_payload and self.fail_payload in str(payload):
             return 503, {}
         if method == "POST":
             n = max(self.issues, default=2) + 1
@@ -110,8 +110,7 @@ class ResizeTest(unittest.TestCase):
         self.check("pending")
         self.check("pending")
         self.assertEqual([b["shape"] for b in self.client.launch_bodies], [hunt.AMD_SHAPE])
-        self.assertEqual(len(self.client.reports), 1)
-        self.assertEqual(self.client.reports[0]["shapeAvailabilities"], [{"instanceShape": hunt.AMD_SHAPE}])
+        self.assertFalse(self.client.reports)
         self.assertEqual(self.client.reads, 0)
         self.assertFalse(self.client.updates)
         self.client.existing_amd = True
@@ -150,6 +149,11 @@ class ResizeTest(unittest.TestCase):
         del os.environ["A1_RESIZE_MODE"]
         self.check("resize_plan")
         self.assertEqual(len(self.client.reports), 2)
+        for report in self.client.reports:
+            self.assertEqual(report["availabilityDomain"], "original-ad")
+            self.assertEqual(report["shapeAvailabilities"], [
+                {"instanceShape": hunt.SHAPE, "instanceShapeConfig": {"ocpus": 4, "memoryInGBs": 24}}
+            ])
         self.assertFalse(self.client.updates)
         self.assertEqual(len(self.issues), 2)  # original A1 and normal AMD notices
 
@@ -161,13 +165,12 @@ class ResizeTest(unittest.TestCase):
         self.assertFalse(self.client.updates)
         self.assertFalse(self.disabled)
 
-    def test_positive_report_uses_original_domain_and_conditional_update_only(self):
+    def test_apply_direct_conditional_update_ignores_capacity_report(self):
+        self.client.capacity = "OUT_OF_HOST_CAPACITY"
         self.check("pending")
-        self.assertEqual(self.client.launch_bodies, [])
-        self.assertEqual(self.client.reports[0]["availabilityDomain"], "original-ad")
+        self.assertFalse(self.client.launch_bodies)
+        self.assertFalse(self.client.reports)
         expected = {"ocpus": 4, "memoryInGBs": 24}
-        self.assertEqual(self.client.reports[0]["shapeAvailabilities"], [
-            {"instanceShape": hunt.SHAPE, "instanceShapeConfig": expected}])
         update, = self.client.updates
         self.assertEqual(update["body"], {"shape": hunt.SHAPE, "shapeConfig": expected})
         self.assertEqual(update["extra_headers"]["if-match"], self.client.etag)
@@ -196,15 +199,15 @@ class ResizeTest(unittest.TestCase):
         self.check("resize_review")
         self.issues[3]["state"] = "closed"
         self.issues.pop(4)
-        self.fail = "AMD 已就绪"
+        self.fail_payload = "AMD 已就绪"
         self.check("retry")
         self.assertFalse(self.client.updates)
         self.assertEqual(self.client.reads, 0)
 
     def test_failed_journal_stale_sha_and_root_query_failure_prevent_put(self):
-        self.fail = resize.MARKER
+        self.fail_payload = resize.MARKER
         self.check("retry")
-        self.fail = ""
+        self.fail_payload = ""
         self.client.faults["root"] = True
         self.check("retry")
         self.client.faults.clear()
@@ -212,9 +215,10 @@ class ResizeTest(unittest.TestCase):
         self.check("retry")
         self.assertFalse(self.client.updates)
 
-    def test_unavailable_malformed_or_forbidden_report_never_updates(self):
+    def test_plan_unavailable_malformed_or_forbidden_report_never_updates(self):
+        os.environ["A1_RESIZE_MODE"] = "plan"
         self.client.capacity = "OUT_OF_HOST_CAPACITY"
-        self.check("no_capacity")
+        self.check("resize_plan")
         for result in ((403, {}, {}), (200, {}, {}), (500, {}, {})):
             self.client.responses["precheck"] = result
             self.check("retry")
@@ -252,18 +256,65 @@ class ResizeTest(unittest.TestCase):
             self.check("resize_review", Cloud())
         self.assertNotIn("private details", str(self.issues))
 
-    def test_explicit_capacity_rejection_requires_readback_and_cooldown(self):
-        self.client.update = (500, {"message": "Out of host capacity"}, {})
-        self.check("no_capacity")
-        self.assertEqual(self.client.reads, 2)
-        self.assertIn(":idle:", self.issues[4]["body"])
+    def test_conflict_without_capacity_error_stays_pending(self):
+        self.client.update = (409, {"code": "IncorrectState"}, {})
+        self.check("pending")
+        self.check("pending")
+        self.assertEqual(len(self.client.updates), 1)
+        self.assertIn(":pending:", self.issues[4]["body"])
+
+    def test_quota_error_takes_precedence_over_capacity_text_and_survives_restart(self):
+        self.client.update = (409, {"code": "QuotaExceeded", "message": "Out of capacity"}, {})
+        self.check("resize_review")
+        self.assertIn(":quota:", self.issues[4]["body"])
         fresh = Cloud()
-        self.check("no_capacity", fresh)
+        self.check("resize_review", fresh)
         self.assertFalse(fresh.updates)
-        with patch.object(resize.time, "time", return_value=10**10):
-            self.check("pending", fresh)
-        self.assertEqual(len(fresh.updates), 1)
+
+    def test_confirmed_capacity_failures_retry_each_tick_with_fresh_tokens(self):
+        self.client.update = (500, {"message": "Out of host capacity"}, {})
+        for attempt in (1, 2):
+            self.check("no_capacity")
+            self.assertEqual(self.client.reads, attempt * 2)  # initial GET and rejection readback
+            self.assertEqual(len(self.client.updates), attempt)
+            self.assertIn(":idle:", self.issues[4]["body"])
+        self.client.update = (202, {}, {})
+        self.check("pending")
+        self.assertEqual(self.client.reads, 5)
+        self.check("pending")
+        self.assertEqual(len(self.client.updates), 3)
+        tokens = {request["extra_headers"]["opc-retry-token"] for request in self.client.updates}
+        self.assertEqual(len(tokens), 3)
+        self.assertTrue(all(token and token not in str(self.issues) for token in tokens))
+        self.assertFalse(self.client.reports)
+        self.assertIn(":pending:", self.issues[4]["body"])
         self.assertEqual(len(self.issues), 3)
+        fresh = Cloud()
+        self.check("pending", fresh)
+        self.assertFalse(fresh.updates)
+
+    def test_existing_idle_record_is_reusable_only_after_fresh_validation(self):
+        key = resize.digest(original()["id"])
+        self.issues[3] = self.issue(3, f"{resize.MARKER}{key}:idle:{int(resize.time.time())}:- -->")
+        self.client.extra = [original(state="STOPPED")]
+        self.check("resize_review")
+        self.assertFalse(self.client.updates)
+        fresh = Cloud()
+        self.check("pending", fresh)
+        self.assertEqual(fresh.reads, 1)
+        self.assertEqual(len(fresh.updates), 1)
+        self.assertIn(":pending:", self.issues[3]["body"])
+
+    def test_failure_to_persist_release_keeps_update_blocked(self):
+        self.client.update = (500, {"message": "Out of host capacity"}, {})
+        self.fail_payload = ":idle:"
+        self.check("retry")
+        self.assertEqual(len(self.client.updates), 1)
+        self.assertIn(":pending:", self.issues[4]["body"])
+        self.fail_payload = ""
+        fresh = Cloud()
+        self.check("pending", fresh)
+        self.assertFalse(fresh.updates)
 
     def test_async_capacity_failure_matches_work_request_without_exposing_id(self):
         work_id = "ocid1.workrequest.unpublished"
@@ -279,6 +330,51 @@ class ResizeTest(unittest.TestCase):
         self.assertIn(":idle:", self.issues[4]["body"])
         self.assertFalse(fresh.updates)
 
+    def test_stale_idle_list_cannot_overwrite_newer_pending_record(self):
+        self.client.update = 500, {"code": "OutOfHostCapacity"}, {}
+        self.check("no_capacity")
+        old = self.issues[4].copy()
+        self.client.update = TimeoutError()
+        self.check("pending")
+
+        def stale_list(method, path, payload=None):
+            if method == "GET" and "/issues?" in path:
+                return 200, [self.issues[2], self.issues[3], old]
+            return self.github(method, path, payload)
+
+        self.api.side_effect = stale_list
+        self.check("resize_review")
+        self.assertEqual(len(self.client.updates), 2)
+        fresh = Cloud()
+        self.check("resize_review", fresh)
+        self.assertFalse(fresh.updates)
+        self.assertIn(":pending:", self.issues[4]["body"])
+
+    def test_lost_work_request_write_blocks_early_success_after_restart(self):
+        work_id = "private-work-id"
+        self.client.update = 202, {}, {"opc-work-request-id": work_id}
+        self.fail_payload = resize.digest(work_id)
+        self.check("retry")
+        self.assertIn(":unconfirmed", self.issues[4]["body"])
+        fresh = Cloud(original(4, 24))
+        fresh.work = [{"id": work_id, "status": "IN_PROGRESS"}]
+        self.check("resize_review", fresh)
+        self.assertFalse(fresh.updates)
+        self.assertEqual(self.issues[4]["state"], "open")
+        self.assertNotIn(5, self.issues)
+
+    def test_capacity_rejection_then_readback_failure_needs_another_verified_read(self):
+        self.client.update = 500, {"code": "OutOfHostCapacity"}, {}
+        with patch.object(resize, "get_original", side_effect=[
+                (original(), self.client.etag), hunt.HuntError("read failed")]):
+            self.check("retry")
+        self.assertIn(":rejected:", self.issues[4]["body"])
+        fresh = Cloud()
+        self.check("retry", fresh)
+        self.assertFalse(fresh.updates)
+        self.check("pending", fresh)
+        self.assertEqual(len(fresh.updates), 1)
+
     def test_throttle_respects_retry_after_and_delays_readback(self):
         self.client.update = (429, {}, {"Retry-After": "300"})
         self.check("rate_limited")
@@ -287,14 +383,19 @@ class ResizeTest(unittest.TestCase):
         self.check("retry")
         self.assertEqual(self.client.reads, 2)
         self.assertEqual(len(self.client.updates), 1)
+        self.assertIn(":idle:", self.issues[4]["body"])
+        self.client.update = (202, {}, {})
+        self.check("pending")
+        self.assertEqual(len(self.client.updates), 2)
+        self.assertEqual(self.client.reads, 3)
 
     def test_completion_retries_only_notification_or_shutdown(self):
         self.client.extra = [original(4, 24)]
-        self.fail = "resized-4x24"
+        self.fail_payload = "resized-4x24"
         self.check("retry")
-        self.fail = "disable"
+        self.fail_payload = "disable"
         self.check("retry")
-        self.fail = ""
+        self.fail_payload = ""
         self.check("resized")
         self.assertTrue(self.disabled)
         self.assertFalse(self.client.updates)
@@ -339,11 +440,18 @@ class ResizeTest(unittest.TestCase):
     def test_etag_conflict_is_never_blindly_retried(self):
         self.client.update = (412, {"code": "NoEtagMatch"}, {})
         self.check("retry")
-        self.check("no_capacity")
         self.assertEqual(len(self.client.updates), 1)
+        self.assertEqual(self.client.reads, 2)
+        self.assertIn(":idle:", self.issues[4]["body"])
+        self.client.etag = '"version-2"'
+        self.client.update = (202, {}, {})
+        self.check("pending")
+        self.assertEqual(len(self.client.updates), 2)
         self.assertEqual(self.client.reads, 3)
+        self.assertEqual(self.client.updates[1]["extra_headers"]["if-match"], self.client.etag)
 
     def test_wrong_shape_in_capacity_report_is_not_positive(self):
+        os.environ["A1_RESIZE_MODE"] = "plan"
         self.client.responses["precheck"] = (200, {"shapeAvailabilities": [
             {"instanceShape": hunt.AMD_SHAPE, "availabilityStatus": "AVAILABLE"}]}, {})
         self.check("retry")
@@ -366,7 +474,15 @@ class ResizeTest(unittest.TestCase):
 
     def test_amd_fails_to_close_launch_record(self):
         self.issues[3] = self.issue(3, hunt.hold_marker(hunt.AMD_SHAPE))
-        self.fail = "closed"
+        self.fail_payload = "closed"
         self.check("retry")
         self.assertEqual(self.client.reads, 0)
         self.assertFalse(self.client.updates)
+
+    def test_open_pending_record_does_not_expire_into_new_put(self):
+        key = resize.digest(original()["id"])
+        self.issues[3] = self.issue(3, f"{resize.MARKER}{key}:pending:1:- -->")
+        self.check("resize_review")
+        self.assertEqual(self.issues[3]["state"], "open")
+        self.assertFalse(self.client.updates)
+        self.assertFalse(self.client.reports)

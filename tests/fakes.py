@@ -41,7 +41,6 @@ class FakeClient:
         self.idle_issues = {}
         self.known_ids = {}
         self.resize_record = None
-        self.resize_submitted = False
 
     def list_all(self, host, path, query=None):
         if path in self.faults:

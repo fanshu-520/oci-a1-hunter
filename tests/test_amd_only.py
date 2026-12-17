@@ -61,10 +61,13 @@ class AmdOnlyTest(unittest.TestCase):
                                         (False, "OUT_OF_HOST_CAPACITY", "no_capacity")):
             with self.subTest(dry=dry), patch.object(hunt, "DRY_RUN", dry):
                 client = FakeClient(capacity="AVAILABLE", amd_capacity=capacity)
+                client.responses["amd"] = 500, {"code": "OutOfHostCapacity"}, {}
                 self.check_round(client)
                 self.assertEqual(hunt.LAST_STATUS, expected)
-                self.assertTrue(client.request.called)
-                self.assertEqual(client.launch_bodies, [])
+                client.request.assert_called_once()
+                path = "/computeCapacityReports" if dry else "/instances"
+                self.assertTrue(client.request.call_args.args[2].endswith(path))
+                self.assertEqual(len(client.launch_bodies), 0 if dry else 1)
                 self.notify.assert_not_called()
                 self.disable.assert_not_called()
 
@@ -171,11 +174,45 @@ class ActionsAmdTest(unittest.TestCase):
         self.check(FakeClient(existing=True, existing_amd=True), "retry")
         self.disable.assert_not_called()
 
-    def test_no_capacity_and_dry_run_do_not_write_issues(self):
-        self.check(FakeClient(), "no_capacity")
+    def test_dry_run_does_not_write_issues_even_if_no_capacity(self):
         with patch.object(hunt, "DRY_RUN", True):
+            self.check(FakeClient(), "dry_run_ok")
             self.check(FakeClient(capacity="AVAILABLE"), "dry_run_ok")
         self.assertTrue(all(c.args[0] == "GET" for c in self.api.call_args_list))
+
+    def test_amd_quota_rejection_pauses_writes_across_runners_until_closed(self):
+        client = FakeClient()
+        client.responses["amd"] = 400, {"code": "LimitExceeded"}, {}
+        self.check(client, "quota_paused")
+        self.assertIn(hunt.AMD_QUOTA, self.issues[12]["body"])
+        fresh = FakeClient()
+        self.check(fresh, "quota_paused")
+        self.assertFalse(fresh.launch_bodies)
+        self.issues[12]["state"] = "closed"
+        self.check(fresh, "pending")
+        self.assertEqual(len(fresh.launch_bodies), 1)
+
+    def test_amd_conflict_keeps_hold_even_after_restart(self):
+        client = FakeClient()
+        client.responses["amd"] = 409, {"code": "IncorrectState"}, {}
+        self.check(client, "pending")
+        fresh = FakeClient()
+        self.check(fresh, "pending")
+        self.assertFalse(fresh.launch_bodies)
+
+    def test_stale_idle_amd_listing_never_overwrites_live_hold(self):
+        client = FakeClient()
+        client.responses["amd"] = 500, {"code": "OutOfHostCapacity"}, {}
+        self.check(client, "no_capacity")
+        old = self.issues[12].copy()
+        client.responses["amd"] = TimeoutError()
+        self.check(client, "pending")
+        self.api.side_effect = lambda method, path, payload=None: (
+            (200, [old]) if "/issues?" in path else self.github(method, path, payload))
+        fresh = FakeClient()
+        self.check(fresh, "retry")
+        self.assertIn(hunt.hold_marker(hunt.AMD_SHAPE), self.issues[12]["body"])
+        self.assertFalse(fresh.launch_bodies)
 
     def test_missing_or_closed_record_prevents_submission(self):
         for result in ((503, {}), (201, {}), (201, {"number": 12, "state": "closed"})):

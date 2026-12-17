@@ -75,7 +75,6 @@ class OciClient:
         self.idle_issues: dict[str, int] = {}
         self.known_ids: dict[str, str] = {}
         self.resize_record = None
-        self.resize_submitted = False
 
     def _sign(self, signing_string: str) -> str:
         proc = subprocess.run(
@@ -219,8 +218,15 @@ def throttled(client: OciClient, headers: dict) -> None:
     raise HuntError("OCI 限流（HTTP 429），暂停本次请求")
 
 
+def is_quota_error(status: int, data: object) -> bool:
+    return (status in (400, 403, 409, 412) and isinstance(data, dict)
+            and data.get("code") in ("LimitExceeded", "QuotaExceeded"))
+
+
 def is_capacity_error(status: int, data: object) -> bool:
     if status not in (400, 409, 500, 503) or not isinstance(data, dict):
+        return False
+    if is_quota_error(status, data):
         return False
     if data.get("code") in ("OutOfHostCapacity", "OutOfCapacity"):
         return True
