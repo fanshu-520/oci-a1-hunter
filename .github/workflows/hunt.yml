@@ -1,4 +1,5 @@
 name: OCI A1 Hunter (Singapore)
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'Dry run' || '正式抢机' }} · ${{ github.ref_name }}
 
 # Hardened by design:
 # - Only schedule + manual triggers. No pull_request / pull_request_target,
@@ -31,6 +32,8 @@ concurrency:
 
 jobs:
   hunt:
+    # Trusted candidate branches can validate configuration, never create.
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
     runs-on: ubuntu-latest
     timeout-minutes: 65
     steps:
@@ -65,14 +68,14 @@ jobs:
           echo "::error::无法确认工作流仍启用，本轮不创建实例。"
           exit 1
 
-      - name: Check capacity and hunt A1 and AMD
+      - name: Check capacity and hunt enabled targets
         id: hunt
         if: (github.event_name == 'workflow_dispatch' && inputs.dry_run) || steps.workflow.outputs.active == 'true'
         env:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
-          # A1 already grabbed (1 OCPU/6 GB); Kenny paused A1 checks on
-         # 2026-12-16. Only AMD is hunted until this is set back to true.
+          # A1 was provisioned at 1 OCPU / 6 GB. Only hunt one AMD Micro.
           HUNT_A1: "false"
+          HUNT_AMD: "true"
           HUNT_LOOP_MINUTES: "50"
           HUNT_RETRY_SECONDS: "120"
           HUNT_RESERVED_STORAGE_GBS: ${{ vars.HUNT_RESERVED_STORAGE_GBS }}

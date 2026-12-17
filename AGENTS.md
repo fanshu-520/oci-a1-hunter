@@ -6,16 +6,21 @@
 
 ## 目标（不要扩大）
 
-在 Kenny 的 OCI 账号主区域 `ap-singapore-1`（Pay As You Go）抢两台
-Always Free 机器，各抢 1 台：
+**当前只抢 AMD，保持 A1 暂停。** 在 Kenny 的 OCI 账号主区域 `ap-singapore-1`
+（Pay As You Go）保留一台 A1，新增一台 AMD。2026-12-16 21:23（UTC+8）
+[Issue #2](https://github.com/fanshu-520/oci-a1-hunter/issues/2) 已确认 A1 当时处于 `RUNNING`。
 
 | 机器 | 规格 | 实例名 | 备注 |
 | --- | --- | --- | --- |
-| A1（ARM） | `VM.Standard.A1.Flex`，先试 2 OCPU/12 GB，无容量同轮降级试 1 OCPU/6 GB | `kenny-a1-sg` | 降级抢到后，后续在容量允许时扩容到 2/12 |
+| A1（ARM） | `VM.Standard.A1.Flex`，现有 1 OCPU / 6 GB | `kenny-a1-sg` | 保持原样，不补建、不启停、不扩容 |
 | AMD（x86） | `VM.Standard.E2.1.Micro`，1/8 OCPU/1 GB | `kenny-amd-sg` | 免费额度最多 2 台，Kenny 只抢 1 台，不要自作主张加第二台 |
 
 系统均为 Canonical Ubuntu 24.04（A1 用 aarch64 镜像，AMD 用 x86 镜像），
 启动盘各 50 GB，分配公网 IP，SSH 公钥来自 Secret `OCI_SSH_PUBLIC_KEY`。
+
+[工作流](.github/workflows/hunt.yml) 和脚本默认都要保持 `HUNT_A1=false`、`HUNT_AMD=true`。
+未经 Kenny 明确要求，不恢复 A1。暂停期间禁止单独查询 A1 实例、根区间用量、镜像和容量，
+不更新或重开已关闭的 A1 通知。即使 A1 从清单中消失，也不能自动补建。
 
 ## 硬性上限（PAYG 账号，超了真扣钱）
 
@@ -23,12 +28,17 @@ Always Free 机器，各抢 1 台：
   Always Free 额度（1,500 OCPU 小时 + 9,000 GB 小时/月），禁止照抄。
 - AMD 只建 1 台 `VM.Standard.E2.1.Micro`，不建其他任何 AMD/付费规格。
 - 启动卷和普通块卷合计不得超过 200 GB Always Free 块存储额度（两台各 50 GB）。
-  其他区间如有用量，请在仓库变量 `HUNT_RESERVED_STORAGE_GBS` 里预留。
+  其他区间如有用量，在仓库变量 `HUNT_RESERVED_STORAGE_GBS` 中预留实际占用量
+  （0–200 GB，默认 0）。检查目标可用域的启动卷、块卷、预留量及计划新增量。
+  区间内现有 A1 启动卷已计入用量，勿重复预留。暂停目标的未决请求也要预留空间。
+  列表不完整、容量未知或预计超额时暂停所有创建。
 - 不创建目标之外的任何云资源（数据库、负载均衡、额外卷、预留 IP 等）。
 - OCI 侧已有保护，不要删除或放宽：配额策略 `a1-hunter-quota`
   （A1 上限 2 核/12 GB、存储 200 GB，作用于 compartment `a1-hunter`）
   和预算告警 `a1-hunter-budget`（每月 1 单位、1% 阈值告警）。
-- 创建前必须先查已有实例：同规格或同名实例已存在就绝不重复创建。
+- 每次创建前复查实例。同规格或同名实例尚未终止时，禁止重复创建。
+  必须指定专用区间。将来即使获准恢复 A1，根区间已有 A1 或查询失败时也须暂停创建 A1。
+  脚本无法核算其他子区间和当月已消耗的全部免费额度，需在控制台核实。
 
 ## 密钥与隐私（本仓库是 Public）
 
@@ -37,8 +47,9 @@ Always Free 机器，各抢 1 台：
   私钥发到聊天或文件里。
 - 日志、Issue、摘要、提交信息里禁止出现：私钥、Authorization 头、
   实例公网 IP（成功通知只写实例名/规格/状态，IP 到控制台看）。
-- 其余 Secrets：`OCI_TENANCY_OCID`、`OCI_USER_OCID`、
+- 其余必填 Secrets 包括 `OCI_TENANCY_OCID`、`OCI_USER_OCID`、
   `OCI_COMPARTMENT_OCID`、`OCI_FINGERPRINT`、`OCI_SSH_PUBLIC_KEY`。
+  可选的镜像、子网和可用域设置见 [README](README.md#github-secrets-与变量)。
   不要新增需要 Kenny 手工填的 Secret，除非没有别的办法且已向他说明。
 - 专用 IAM 用户 `a1-hunter-bot`（组 `a1-hunters`）权限只限
   compartment `a1-hunter` 内的实例/卷/网络使用等最小集合，
@@ -46,31 +57,68 @@ Always Free 机器，各抢 1 台：
 
 ## 工作流安全（不要削弱）
 
-- 触发方式只有 `schedule`（每小时备份）和 `workflow_dispatch`，
-  以及无容量轮次结束时的自触发。禁止加入 `pull_request` /
+- 触发方式只有 `schedule`（每小时第 3 分钟备份）和 `workflow_dispatch`
+  （手动运行和续派到 `main`）。禁止加入 `pull_request` /
   `pull_request_target` 等会让外部代码带着 Secrets 运行的触发。
-- 唯一第三方 Action 是官方 `actions/checkout`，必须锁定完整 commit SHA，
+- 唯一使用的 Action 是官方 `actions/checkout`，必须锁定完整 commit SHA，
   且 `persist-credentials: false`。新增 Action 需 Kenny 同意并同样锁 SHA。
 - 权限保持最小：`contents: read`、`issues: write`、`actions: write`。
 - `hunt.py` 只用 Python 标准库 + 系统 `openssl` 签名，不引入第三方包。
-- 手动运行默认 `dry_run=true`（只检查不创建）；正式抢机靠自触发链条
-  （每轮内部每 2 分钟重试约 50 分钟，无容量/限流时自动派发下一轮）。
+- 手动默认 `dry_run=true`，只检查一次。保持独立并发组，禁止在 dry run 创建实例、
+  写入 Issue、停用工作流或派发正式轮。正式轮共用同一并发组，保持
+  `cancel-in-progress: false`，启动前检查工作流仍为 `active`。
+- 正式轮只在 `main` 运行。创建前及处理就绪通知和停用前，核对当前分支、
+  `GITHUB_SHA` 与远端 `main` 一致，工作流仍启用。无法确认时禁止继续执行这些操作。
 
-## 运行与改动规矩
+## 创建与就绪判断
 
-- Kenny 已授权 full access：出问题先自行修复，特别严重才找他。
-  但「没抢到」不等于「在跑」——检查进度必须同时确认 Issue 和
-  Actions 确实有运行在进行；链条断了（超过约 70 分钟无运行）先重启链条。
-- 改 `hunt.py` 后：先本地跑 `python3 -m unittest discover -b` 全过，
-  行为变化同步更新测试；推送后先跑一轮 dry run 验证，
-  再手动派发 `dry_run=false` 的正式轮（正式轮串行排队，dry run 单独执行），
-  确认新轮在跑才算改完。
-- `no_capacity` / `rate_limited` / `pending` / `retry` 触发下一轮。
-  创建待核实期间保留机器人提醒。任一台确认运行后建 Issue 通知，另一台继续抢。
-  只有两个不同的目标实例均为 RUNNING 且通知成功才停用工作流。
-  非容量错误要写进运行摘要并保持链条存活，不能让一台的失败拖死另一台。
-- 容量报告说 AVAILABLE 不等于能创建成功（新加坡经常报告有量、
-  创建时 Out of host capacity），以创建结果为准，不要据此向 Kenny 报喜。
+- 预检明确返回 `OUT_OF_HOST_CAPACITY` 或 `AVAILABLE` 且数量为 0 时等待重试。
+  新加坡的 `AVAILABLE` 可能省略 `availableCount` 或返回 `null`，允许尝试创建。
+  预检 403 时正式轮可直接尝试创建。429 时暂停并退避。预检不作为就绪证据。
+- 保留旧的 A1 两档逻辑供将来明确恢复时使用。只有 2/12 预检或创建明确无容量时，
+  才可同轮降到 1/6。其他错误、超时和普通 5xx 禁止降档。两个机型的错误分别处理。
+- 创建前复查实例，先保存并验证 `github-actions[bot]` 的开放待核实 Issue，再发起请求。
+  同一请求保持稳定的 `opc-retry-token`。明确拒绝后将记录改为“等待下一次尝试”，
+  后续复用同一条 Issue。未确认写入时禁止下单。不要在公开内容中写入 OCID 或令牌。
+- 已受理或响应不明时保留待核实标记。本轮有 ID 时按原 ID 复查，跨轮用 ID 的 SHA-256
+  摘要核对。旧版无摘要提醒仍应阻止下单。短暂空列表、单次 404 或 `PROVISIONING`
+  都不能作为再次创建的依据。重复提醒、停机、多个匹配或 ID 冲突时人工核对。
+- AMD 必须唯一，名称与规格均匹配，有有效 ID 且为 `RUNNING` 才发就绪通知。
+  就绪通知按实例去重，包含已关闭的通知。成功后自动关闭对应待核实提醒。
+- 只有 AMD 就绪时才从已读取的同一份实例清单核对 A1。A1 必须唯一、名称和规格匹配、
+  属于允许的两档、为 `RUNNING`、ID 与 AMD 不同、对应原就绪通知，且无待核实提醒。
+  若不能确认，只报告 AMD 就绪，`amd_ready` 停止自派发并保留每小时定时任务。
+- 两台就绪、通知确认且待核实提醒处理完毕后才停用工作流。停用失败须重试，
+  只有请求成功后才能报告已停用。核对后再按清理清单操作。
+
+## 运行与恢复
+
+Kenny 已授权 full access。出问题先自行修复，特别严重时向 Kenny 说明。
+
+1. 同时检查 [Actions](https://github.com/fanshu-520/oci-a1-hunter/actions/workflows/hunt.yml)
+   和 [Issues](https://github.com/fanshu-520/oci-a1-hunter/issues)。核对 `main`、提交 SHA、
+   正式轮输入和 `Check capacity and hunt enabled targets` 步骤。排队、dry run 和跳过的步骤
+   都不能计作正式轮在运行。
+2. 每轮约 50 分钟，通常每 120 秒复查。`no_capacity`、`rate_limited`、`pending`、
+   `retry` 可续派。确认续派成功还要检查下一轮是否已实际执行。
+   [运行摘要说明](README.md#如何读运行摘要)
+3. 发现 `hold_failed` 时立即核对 OCI 创建结果和 Issues 读写权限。
+   自派发已中断，每小时备份仍可能触发。确认创建已失败或实例已终止、没有在途请求、
+   残留卷已计入用量之后，才可手动关闭对应待核实提醒。实例正常就绪时由脚本自动关闭待核实提醒。
+4. AMD 未就绪且超过约 70 分钟无正式轮时，先查上轮摘要、续派步骤和待核实提醒。
+   排除重复创建和超额风险后，从 `main` 派发 `dry_run=false` 并确认启动。
+
+## 修改与发布
+
+- 修改 `hunt.py` 或工作流时，同步更新受影响的测试与文档。在仓库根目录运行
+  `python3 -m unittest discover -b`。离线测试应显式区分当前 AMD 模式和历史双机模式。
+  涉及工作流时也检查 YAML、分支条件和续派条件。
+- 定时触发和续派会读取 `main`。先将候选提交推到可信分支，手动运行
+  `dry_run=true`，核对实际 SHA、`dry_run_ok` 及跳过续派的结果。
+  遇到 `dry_run_incomplete` 时先处理原因，再验证。
+- 将验证过的版本发布到 `main`，核对远端提交，再手动派发 `dry_run=false`。
+  正式轮可能排队，确认新版本的抢机步骤实际执行后才算上线。
+- 仅更新文档时也要核对链接和远端提交。旧轮发现 SHA 已变化会暂停创建，留意下一轮是否切换成功。
 
 ## 沟通规矩
 
@@ -82,11 +130,11 @@ Always Free 机器，各抢 1 台：
 
 ## 抢齐之后（清理清单，缺一不可）
 
-1. 到 OCI 控制台确认两台实例 Running，记下公网 IP。
-2. 若 A1 是 1 OCPU/6 GB 降级规格：扩容到 2/12 前先向 Kenny 说明
-   扩容需停机、重启同样需要容量、没容量会停着等，挑时机再操作。
-3. 把 SSH 入站来源从 `0.0.0.0/0` 收紧到 Kenny 的公网 IP `/32`
-   （当前全开是临时状态，不要长期保持）。
+1. 到 OCI 控制台确认两台实例均为 `RUNNING`，私下记录公网 IP。核实两台就绪通知、
+   待核实提醒已关闭、工作流已停用，且没有仍在执行的正式轮，再进行密钥清理。
+2. 保留 A1 的 1 OCPU / 6 GB。将来考虑扩容前先说明停机和无容量时无法重启的风险，
+   得到 Kenny 明确同意后再安排。
+3. 首次登录前确认 SSH 入站来源已收紧到 Kenny 的公网 IP `/32`，禁止长期开放 `0.0.0.0/0`。
 4. 删除 GitHub Secret `OCI_API_KEY`；删除 OCI 专用用户
    `a1-hunter-bot` 的 API 密钥。
 5. 检查 Always Free 用量与账单，确认无超额收费。

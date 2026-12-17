@@ -119,6 +119,11 @@ def make_cfg():
     )
 
 
+def saved_issue(method, path, payload):
+    return (201 if method == "POST" else 200,
+            dict({"number": 12, "state": "open", "user": {"login": "github-actions[bot]"}}, **payload))
+
+
 class FakeClient:
     def __init__(self, capacity="OUT_OF_HOST_CAPACITY", existing=False,
                  amd_capacity=None, existing_amd=False, tier_capacity=None):
@@ -135,6 +140,7 @@ class FakeClient:
         self.inventory_reads = 0
         self.pending = set()
         self.holds = {}
+        self.idle_issues = {}
         self.known_ids = {}
 
     def list_all(self, host, path, query=None):
@@ -236,7 +242,9 @@ class FakeClient:
 class RunFlowTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {}, clear=True))
-        self.enterContext(patch.object(hunt, "DRY_RUN", False))
+        self.enterContext(patch.multiple(hunt, HUNT_A1=True, HUNT_AMD=True,
+                                         DRY_RUN=False, CAPACITY_PRECHECK=True))
+        self.enterContext(patch.object(hunt, "require_live_writer"))
         self.notify = self.enterContext(patch.object(hunt, "notify_ready", return_value=True))
         self.disable = self.enterContext(patch.object(hunt, "disable_workflow", return_value=True))
         self.summary = self.enterContext(patch.object(hunt, "write_summary"))
@@ -530,7 +538,8 @@ class RunFlowTest(unittest.TestCase):
     def test_hold_survives_new_runner_and_resolves_after_confirmation(self):
         os.environ.update(GITHUB_ACTIONS="true", GITHUB_REPOSITORY="owner/hunter")
         with patch.object(hunt, "github_api") as api:
-            api.side_effect = [(200, []), (201, {"number": 12})]
+            api.side_effect = lambda method, path, *args: (
+                (200, []) if method == "GET" else saved_issue(method, path, *args))
             client = FakeClient(capacity="AVAILABLE", existing_amd=True)
             client.responses[2] = (500, {}, {})
             hunt.run(client, make_cfg())
@@ -538,7 +547,7 @@ class RunFlowTest(unittest.TestCase):
             self.assertNotIn(client.launch_tokens[0], str(payload))
             self.assertIn(hunt.hold_marker(hunt.SHAPE), payload["body"])
             hold = dict(payload, user={"login": "github-actions[bot]"}, number=12)
-            api.side_effect = [(200, [hold]), (200, [hold]), (200, {})]
+            api.side_effect = [(200, [hold]), (200, [hold]), (200, {"state": "closed"})]
             fresh = FakeClient(existing_amd=True, tier_capacity={1: "AVAILABLE"})
             hunt.run(fresh, make_cfg())
             self.assertEqual(fresh.launch_bodies, [])
@@ -552,7 +561,7 @@ class RunFlowTest(unittest.TestCase):
         os.environ.update(GITHUB_ACTIONS="true", GITHUB_REPOSITORY="owner/hunter")
         client = FakeClient(existing_amd=True)
         client.pending.add(hunt.SHAPE)
-        client.holds[hunt.SHAPE] = 9
+        client.holds[hunt.SHAPE] = hunt.LaunchRecord(9)
         with patch.object(hunt, "github_api") as api:
             api.side_effect = [(200, []), (503, {}), (200, []), (200, {"state": "closed"})]
             hunt.run(client, make_cfg())
@@ -564,7 +573,9 @@ class RunFlowTest(unittest.TestCase):
 
     def test_failed_hold_write_prevents_automatic_handoff(self):
         os.environ.update(GITHUB_ACTIONS="true", GITHUB_REPOSITORY="owner/hunter")
-        client = FakeClient(capacity="AVAILABLE", existing_amd=True)
+        client = FakeClient(existing_amd=True)
+        client.extra = [dict(id="a1", displayName=hunt.DISPLAY_NAME, shape=hunt.SHAPE,
+                             lifecycleState="PROVISIONING")]
         with patch.object(hunt, "github_api", side_effect=[(200, []), (503, {}), (503, {})]), \
                 patch.object(hunt, "load_config", return_value=make_cfg()), \
                 patch.object(hunt, "OciClient", return_value=client), \
@@ -572,13 +583,15 @@ class RunFlowTest(unittest.TestCase):
             with self.assertRaises(hunt.HuntError):
                 hunt.main()
         self.assertEqual(hunt.LAST_STATUS, "hold_failed")
-        self.assertEqual(len(client.launch_bodies), 1)
+        self.assertEqual(client.launch_bodies, [])
 
     def test_pending_issue_lookup_failure_blocks_and_fake_author_is_ignored(self):
         os.environ.update(GITHUB_ACTIONS="true", GITHUB_REPOSITORY="owner/hunter")
         forged = {"body": hunt.hold_marker(hunt.SHAPE), "user": {"login": "other"}}
         client = FakeClient(capacity="AVAILABLE", existing_amd=True)
-        with patch.object(hunt, "github_api", side_effect=[(503, {}), (200, [forged]), (201, {"number": 1})]):
+        reads = iter([(503, {}), (200, [forged])])
+        with patch.object(hunt, "github_api", side_effect=lambda method, path, *args: (
+                next(reads) if method == "GET" else saved_issue(method, path, *args))):
             hunt.run(client, make_cfg())
             self.assertEqual(client.launch_bodies, [])
             hunt.run(client, make_cfg())

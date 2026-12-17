@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Hunt Always Free OCI instances in ap-singapore-1: one Ampere A1 plus
-one AMD E2.1.Micro (separate Always Free allowances, shared 200 GB storage).
+"""Hunt one AMD E2.1.Micro in ap-singapore-1. A1 is already provisioned.
 
 Only a fresh inventory can confirm completion. Treat ambiguous submissions as
 pending until reconciliation, and fail closed on incomplete cost checks.
@@ -39,13 +38,11 @@ AMD_SHAPE = "VM.Standard.E2.1.Micro"
 AMD_DISPLAY_NAME = (
     os.environ.get("OCI_AMD_DISPLAY_NAME", "kenny-amd-sg").strip() or "kenny-amd-sg"
 )
-HUNT_AMD = os.environ.get("HUNT_AMD", "true").strip().lower() not in {"0", "false", "no"}
-# Kenny paused A1 hunting on 2026-12-16 after grabbing 1 OCPU/6 GB;
-# the workflow sets HUNT_A1=false so only AMD is checked/created.
-HUNT_A1 = os.environ.get("HUNT_A1", "true").strip().lower() not in {"0", "false", "no"}
+HUNT_AMD = os.environ.get("HUNT_AMD", "true").strip().lower() in {"1", "true", "yes"}
+HUNT_A1 = os.environ.get("HUNT_A1", "false").strip().lower() in {"1", "true", "yes"}
 OS_NAME = os.environ.get("OCI_OS_NAME", "Canonical Ubuntu").strip() or "Canonical Ubuntu"
 OS_VERSION = os.environ.get("OCI_OS_VERSION", "24.04").strip() or "24.04"
-DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in {"1", "true", "yes"}
+DRY_RUN = os.environ.get("DRY_RUN", "true").strip().lower() not in {"0", "false", "no"}
 CAPACITY_PRECHECK = os.environ.get("OCI_CAPACITY_PRECHECK", "true").strip().lower() not in {
     "0",
     "false",
@@ -64,6 +61,13 @@ IDENTITY_HOST = f"identity.{REGION}.oci.oraclecloud.com"
 
 class HuntError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class LaunchRecord:
+    number: int
+    digest: str = ""
+    active: bool = True
 
 
 @dataclass(frozen=True)
@@ -168,7 +172,8 @@ class OciClient:
         self.opener = urllib.request.build_opener(NoRedirect())
         self.retry_after = 0
         self.pending: set[str] = set()
-        self.holds: dict[str, int] = {}
+        self.holds: dict[str, LaunchRecord] = {}
+        self.idle_issues: dict[str, int] = {}
         self.known_ids: dict[str, str] = {}
 
     def _sign(self, signing_string: str) -> str:
@@ -454,6 +459,29 @@ def github_api(method: str, path: str, body: dict | None = None) -> tuple[int, o
         return 0, {}
 
 
+def bot_issue(issue: dict) -> bool:
+    return "pull_request" not in issue and (issue.get("user") or {}).get("login") == "github-actions[bot]"
+
+
+def ready_marker(instance_id: str) -> str:
+    return f"<!-- oci-a1-hunter:{hashlib.sha256(instance_id.encode()).hexdigest()} -->"
+
+
+def find_notice(path: str, instance_id: str) -> dict | None:
+    """Also check closed notifications, without reopening or modifying them."""
+    marker = ready_marker(instance_id)
+    for page in range(1, 21):
+        status, issues = github_api("GET", f"{path}?state=all&per_page=100&page={page}")
+        if status != 200 or not isinstance(issues, list):
+            raise HuntError(f"查询 GitHub 就绪通知失败（HTTP {status}）")
+        for issue in issues:
+            if bot_issue(issue) and marker in (issue.get("body") or ""):
+                return issue
+        if len(issues) < 100:
+            return None
+    raise HuntError("GitHub Issue 列表未查完，跳过本次通知以免重复")
+
+
 def notify_ready(shape: str, display_name: str, instance: dict, final: bool) -> bool:
     """Create one notice per running instance and update it when all are ready."""
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
@@ -473,44 +501,36 @@ def notify_ready(shape: str, display_name: str, instance: dict, final: bool) -> 
 
     # Never put the OCID in a public issue. A lost POST response is reconciled
     # by checking bot-authored issues, including closed ones, before each write.
-    digest = hashlib.sha256(instance_id.encode()).hexdigest()
-    marker = f"<!-- oci-a1-hunter:{digest} -->"
+    marker = ready_marker(instance_id)
     complete = "<!-- oci-a1-hunter:complete -->"
-    note = (
-        f"目标实例均已运行。请查看运行摘要，确认工作流停用后按 README 清单收尾。\n\n{complete}"
-        if final else "仍需确认另一台实例，请保留 API 密钥。"
-    )
+    if final:
+        note = f"两台实例均已运行。请查看运行摘要，确认工作流停用后按 README 清单收尾。\n\n{complete}"
+    elif not HUNT_A1 and shape == AMD_SHAPE:
+        note = "AMD 已就绪。A1 已暂停检测，尚未满足自动停用条件，请核实实例与待核实提醒，暂时保留 API 密钥。"
+    else:
+        note = "仍需确认另一台实例，请保留 API 密钥。"
     payload = {
         "title": f"新加坡 {label} 已就绪：{display_name}",
         "body": f"- 名称：`{display_name}`\n- 规格：`{shape}` {size}\n"
                 f"- 状态：`RUNNING`\n\n{note}\n\n{marker}",
     }
     path = f"/repos/{repo}/issues"
-    for page in range(1, 21):
-        status, issues = github_api("GET", f"{path}?state=all&per_page=100&page={page}")
-        if status != 200 or not isinstance(issues, list):
-            print(f"::warning::查询 GitHub Issue 失败（HTTP {status}），稍后重试。")
-            return False
-        for issue in issues:
-            if "pull_request" in issue or (issue.get("user") or {}).get("login") != "github-actions[bot]":
-                continue
-            body = issue.get("body") or ""
-            if marker not in body:
-                continue
-            if not final or complete in body:
-                return True
-            status, _ = github_api("PATCH", f"{path}/{issue['number']}", payload)
-            if status != 200:
-                print(f"::warning::更新 GitHub Issue 失败（HTTP {status}），稍后重试。")
-                return False
+    try:
+        issue = find_notice(path, instance_id)
+    except HuntError as exc:
+        print(f"::warning::{exc}，稍后重试。")
+        return False
+    if issue is not None:
+        if not final or complete in issue["body"]:
             return True
-        if len(issues) < 100:
-            status, _ = github_api("POST", path, payload)
-            if status != 201:
-                print(f"::warning::创建 GitHub Issue 失败（HTTP {status}），稍后重试。")
-                return False
+        status, _ = github_api("PATCH", f"{path}/{issue['number']}", payload)
+        if status == 200:
             return True
-    print("::warning::GitHub Issue 列表未查完，跳过本次通知以免重复。")
+    else:
+        status, _ = github_api("POST", path, payload)
+        if status == 201:
+            return True
+    print(f"::warning::写入 GitHub 就绪通知失败（HTTP {status}），稍后重试。")
     return False
 
 
@@ -663,6 +683,8 @@ def launch_instance(
     shape_config: dict | None,
 ) -> tuple[str, dict]:
     """Submit once. Never downgrade after an ambiguous response."""
+    if DRY_RUN or not {SHAPE: HUNT_A1, AMD_SHAPE: HUNT_AMD}.get(shape):
+        raise HuntError("当前模式禁止创建该规格")
     launch_body: dict = {
         "availabilityDomain": ad,
         "compartmentId": cfg.compartment_ocid,
@@ -699,7 +721,7 @@ def launch_instance(
     except (HuntError, OSError, http.client.HTTPException):
         return "uncertain", {}
     if status == 429:
-        throttled(client, headers)
+        return "throttled", headers
     if (status in (200, 201) and isinstance(data, dict)
             and isinstance(data.get("id"), str) and data["id"].strip()):
         return "accepted", data
@@ -707,7 +729,7 @@ def launch_instance(
         return "no_capacity", {}
     if status >= 500 or status == 408 or status < 400:
         return "uncertain", {"status": status}
-    raise HuntError(f"创建失败：{describe_error(status, data)}")
+    return "rejected", {"error": describe_error(status, data)}
 
 
 RETRY_STATES = {"no_capacity", "rate_limited", "pending", "retry"}
@@ -728,58 +750,131 @@ def throttled(client: OciClient, headers: dict) -> None:
     raise HuntError("OCI 限流（HTTP 429），暂停本次请求")
 
 
+def require_live_writer() -> None:
+    """Queued runs or a superseded deployment must not launch or disable."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        raise HuntError("仅允许 GitHub Actions 正式轮执行此操作")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    sha = os.environ.get("GITHUB_SHA")
+    if os.environ.get("GITHUB_REF") != "refs/heads/main" or not sha:
+        raise HuntError("仅允许 main 正式轮执行此操作")
+    status, ref = github_api("GET", f"/repos/{repo}/git/ref/heads/main")
+    if (status != 200 or not isinstance(ref, dict) or not isinstance(ref.get("object"), dict)
+            or ref["object"].get("sha") != sha):
+        raise HuntError("无法确认本轮使用最新 main，已暂停写入")
+    status, workflow = github_api("GET", f"/repos/{repo}/actions/workflows/hunt.yml")
+    if status != 200 or not isinstance(workflow, dict) or workflow.get("state") != "active":
+        raise HuntError("无法确认工作流仍处于启用状态，已暂停写入")
+
+
 def hold_marker(shape: str) -> str:
+    # Recognize pending issues created by previous versions.
     return f"<!-- oci-a1-hunter:verify-{LABELS[shape]} -->"
 
 
-def read_holds() -> dict[str, int]:
-    """Unresolved bot alerts must block the affected target across fresh runners."""
+def idle_marker(shape: str) -> str:
+    return f"<!-- oci-a1-hunter:idle-{LABELS[shape]} -->"
+
+
+def read_holds() -> dict[str, LaunchRecord]:
+    """Read only records authored by the repository's Actions bot."""
     if not os.environ.get("GITHUB_ACTIONS"):
         return {}
     path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues"
     status, issues = github_api("GET", f"{path}?creator=github-actions%5Bbot%5D&state=open&per_page=100")
     if status != 200 or not isinstance(issues, list) or len(issues) >= 100:
         raise HuntError("无法确认是否有待核实的创建请求，暂停创建")
-    holds = {}
+    records = {}
     for issue in issues:
-        if "pull_request" in issue or (issue.get("user") or {}).get("login") != "github-actions[bot]":
+        if not bot_issue(issue):
             continue
+        body = issue.get("body") or ""
         for shape in TARGETS:
-            if hold_marker(shape) in (issue.get("body") or ""):
-                holds[shape] = issue["number"]
-    return holds
+            if hold_marker(shape) in body:
+                if shape in records and records[shape].active:
+                    raise HuntError(f"{LABELS[shape]} 有多条待核实提醒，请人工核对")
+                match = re.search(r"<!-- oci-a1-hunter:id-([a-f0-9]{64}) -->", body)
+                records[shape] = LaunchRecord(issue["number"], match[1] if match else "")
+            elif idle_marker(shape) in body:
+                records.setdefault(shape, LaunchRecord(issue["number"], active=False))
+    return records
 
 
 def refresh_holds(client: OciClient) -> None:
-    holds = read_holds()
+    records = read_holds()
+    client.idle_issues = {s: r.number for s, r in records.items() if not r.active}
+    holds = {s: r for s, r in records.items() if r.active}
     # A missing list item alone is not sufficient evidence of a manual resolution.
     for shape in client.holds.keys() - holds.keys():
-        path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues/{client.holds[shape]}"
+        previous = client.holds[shape]
+        path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues/{previous.number}"
         status, issue = github_api("GET", path)
-        if status == 200 and isinstance(issue, dict) and issue.get("state") == "closed":
+        if status != 200 or not isinstance(issue, dict):
+            holds[shape] = previous
+            continue
+        # A release may have succeeded even if its PATCH response was lost.
+        idle = (client.idle_issues.get(shape) == previous.number and bot_issue(issue)
+                and idle_marker(shape) in (issue.get("body") or ""))
+        if issue.get("state") == "closed" or idle:
             client.pending.discard(shape)
             client.known_ids.pop(shape, None)
         else:
-            holds[shape] = client.holds[shape]
+            holds[shape] = previous
     client.holds = holds
 
 
-def persist_holds(client: OciClient) -> bool:
-    """Persist only unresolved requests. Never publish tokens, IDs or API responses."""
+def write_record(client: OciClient, shape: str, *, active: bool) -> bool:
+    """Reuse one bot issue per shape. Never publish request tokens or OCIDs."""
     if not os.environ.get("GITHUB_ACTIONS"):
         return True
-    for shape in client.pending - client.holds.keys():
-        status, issue = github_api("POST", f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues", {
-            "title": f"{LABELS[shape]} 创建结果待核实，已暂停重复创建",
-            "body": "工作流将继续核实实例状态。确认实例运行后会自动关闭此提醒。"
-                    "若控制台已确认请求失败且没有在途实例，请关闭此提醒以恢复尝试。\n\n"
-                    + hold_marker(shape),
-        })
-        if status == 201 and isinstance(issue, dict) and issue.get("number"):
-            client.holds[shape] = issue["number"]
-        else:
-            write_summary("⚠️ 无法保存待核实提醒，请立即检查 OCI 实例和 GitHub Issues 权限。")
-    return client.pending <= client.holds.keys()
+    record = client.holds.get(shape)
+    number = record.number if record else client.idle_issues.get(shape)
+    digest = ""
+    if active:
+        title = f"{LABELS[shape]} 创建结果待核实，已暂停重复创建"
+        body = ("正在提交或核实创建请求。就绪后会自动关闭本提醒。"
+                "如需手动关闭，请先确认 OCI 中没有在途请求或对应实例。\n\n"
+                + hold_marker(shape))
+        if shape in client.known_ids:
+            digest = hashlib.sha256(client.known_ids[shape].encode()).hexdigest()
+            body += f"\n<!-- oci-a1-hunter:id-{digest} -->"
+    else:
+        title = f"{LABELS[shape]} 创建记录 · 等待下一次尝试"
+        body = "上次请求未创建实例，后续尝试会更新本记录。\n\n" + idle_marker(shape)
+
+    path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues"
+    payload = {"title": title, "body": body}
+    if number:
+        status, issue = github_api("PATCH", f"{path}/{number}", dict(payload, state="open"))
+        expected = 200
+    else:
+        status, issue = github_api("POST", path, payload)
+        expected = 201
+    # A successful PATCH can still leave a record closed and invisible to the next run.
+    if (status != expected or not isinstance(issue, dict) or not bot_issue(issue)
+            or issue.get("state") != "open" or (issue.get("body") or "").splitlines() != body.splitlines()
+            or not issue.get("number") or (number and issue["number"] != number)):
+        return False
+    number = issue["number"]
+    if active:
+        client.holds[shape] = LaunchRecord(number, digest)
+        client.idle_issues.pop(shape, None)
+    else:
+        client.holds.pop(shape, None)
+        client.idle_issues[shape] = number
+    return True
+
+
+def persist_holds(client: OciClient) -> bool:
+    saved = True
+    for shape in client.pending:
+        record = client.holds.get(shape)
+        if record and (record.digest or shape not in client.known_ids):
+            continue
+        if not write_record(client, shape, active=True):
+            write_summary(f"⚠️ 无法更新 {LABELS[shape]} 待核实提醒，请检查 OCI 实例和 Issues 权限。")
+            saved = False
+    return saved
 
 
 def inventory(client: OciClient, cfg: Config) -> list[dict]:
@@ -828,6 +923,9 @@ def reconcile(client: OciClient, matches: list[dict], shape: str) -> str:
     if state in ("ready", "pending"):
         if known and matches[0]["id"] != known:
             return "conflict"
+        record = client.holds.get(shape)
+        if record and record.digest and hashlib.sha256(matches[0]["id"].encode()).hexdigest() != record.digest:
+            return "conflict"
         client.known_ids[shape] = matches[0]["id"]
         if state == "ready":
             client.pending.discard(shape)
@@ -867,15 +965,29 @@ def attempt_target(client: OciClient, cfg: Config, shape: str, ad: str, subnet: 
         print(f"{LABELS[shape]} {size or ''} 容量预检：{cap}")
         if DRY_RUN or cap == "no_capacity":
             continue
+        require_live_writer()
         # The initial snapshot may be stale after prechecks or a failed full-size launch.
         existing = existing_a1 if arm else existing_amd
         if existing(inventory(client, cfg)):
             client.pending.add(shape)
             return "pending"
-        outcome, data = launch_instance(client, cfg, ad, subnet, image, shape, TARGETS[shape], size)
-        if outcome == "no_capacity":
-            continue
+        # Survive termination between sending a request and receiving its response.
+        if not write_record(client, shape, active=True):
+            raise HuntError("无法保存待核实提醒，本次未提交创建请求")
         client.pending.add(shape)
+        outcome, data = launch_instance(client, cfg, ad, subnet, image, shape, TARGETS[shape], size)
+        if outcome in {"no_capacity", "rejected", "throttled"}:
+            if write_record(client, shape, active=False):
+                client.pending.discard(shape)
+            else:
+                write_summary(f"{LABELS[shape]} 请求已被拒绝，无法解除待核实提醒，请核对。")
+            if outcome == "throttled":
+                throttled(client, data)
+            if outcome == "rejected":
+                raise HuntError(f"创建失败：{data['error']}")
+            if shape in client.pending:
+                return "pending"
+            continue
         if outcome == "accepted":
             client.known_ids[shape] = data["id"]
         else:
@@ -896,8 +1008,10 @@ def finish(status: str, lines: list[str]) -> int:
 
 
 def run(client: OciClient, cfg: Config) -> int:
+    if not HUNT_A1 and not HUNT_AMD:
+        raise HuntError("HUNT_A1 与 HUNT_AMD 不能同时关闭")
     client.retry_after = 0
-    lines: list[str] = []
+    lines = [] if HUNT_A1 else ["A1 已暂停主动检测"]
     try:
         instances = inventory(client, cfg)
         refresh_holds(client)
@@ -905,8 +1019,6 @@ def run(client: OciClient, cfg: Config) -> int:
         status = "rate_limited" if client.retry_after else "retry"
         return finish("dry_run_incomplete" if DRY_RUN else status, [str(exc)])
 
-    if not HUNT_A1 and not HUNT_AMD:
-        raise HuntError("HUNT_A1 与 HUNT_AMD 不能同时关闭")
     found = {}
     if HUNT_A1:
         found[SHAPE] = existing_a1(instances)
@@ -924,9 +1036,28 @@ def run(client: OciClient, cfg: Config) -> int:
     if HUNT_A1 and HUNT_AMD and found[SHAPE] and found[AMD_SHAPE]:
         if {i.get("id") for i in found[SHAPE]} & {i.get("id") for i in found[AMD_SHAPE]}:
             states = dict.fromkeys(found, "conflict")
-    complete = HUNT_AMD and all(s == "ready" for s in states.values())
+    complete = states.get(AMD_SHAPE) == "ready" and states.get(SHAPE) == "ready"
     notices_ok = True
+    if not HUNT_A1 and states.get(AMD_SHAPE) == "ready":
+        # One passive check at completion. Never issue A1-specific API calls.
+        a1 = existing_a1(instances)
+        complete = (SHAPE not in client.holds and classify(a1, SHAPE) == "ready"
+                    and a1[0]["id"] != found[AMD_SHAPE][0]["id"])
+        if complete and os.environ.get("GITHUB_ACTIONS"):
+            path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues"
+            try:
+                complete = find_notice(path, a1[0]["id"]) is not None
+            except HuntError as exc:
+                lines.append(str(exc))
+                complete = notices_ok = False
+        if not complete:
+            lines.append("AMD 已就绪，尚无法确认两台均已就绪，请核实 A1 及原就绪通知")
     if not DRY_RUN:
+        if "ready" in states.values():
+            try:
+                require_live_writer()
+            except HuntError as exc:
+                return finish("retry", lines + [str(exc)])
         if not persist_holds(client):
             notices_ok = False
         for shape, state in states.items():
@@ -935,13 +1066,17 @@ def run(client: OciClient, cfg: Config) -> int:
             if not notify_ready(shape, TARGETS[shape], found[shape][0], complete):
                 lines.append(f"{LABELS[shape]} 通知未确认，稍后补发")
                 notices_ok = False
-            elif shape in client.holds:
-                path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues/{client.holds[shape]}"
-                if github_api("PATCH", path, {"state": "closed"})[0] != 200:
-                    lines.append(f"{LABELS[shape]} 待核实提醒未能关闭")
+            elif shape in client.holds or shape in client.idle_issues:
+                record = client.holds.get(shape)
+                number = record.number if record else client.idle_issues[shape]
+                path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues/{number}"
+                status, issue = github_api("PATCH", path, {"state": "closed"})
+                if status != 200 or not isinstance(issue, dict) or issue.get("state") != "closed":
+                    lines.append(f"{LABELS[shape]} 创建记录未能关闭")
                     notices_ok = False
                 else:
-                    del client.holds[shape]
+                    client.holds.pop(shape, None)
+                    client.idle_issues.pop(shape, None)
 
     missing = [shape for shape, state in states.items() if state == "missing"]
     errors = not notices_ok
@@ -950,6 +1085,8 @@ def run(client: OciClient, cfg: Config) -> int:
             ad, subnet = discover_network(client, cfg)
             # Reserve space for requests which have not appeared in either inventory yet.
             unseen = sum(state == "pending" and not found[shape] for shape, state in states.items())
+            # Preserve the storage allowance for unresolved requests from a paused target.
+            unseen += len(client.holds.keys() - states.keys())
             check_storage(client, cfg, ad, len(missing) + unseen)
         except HuntError as exc:
             lines.append(str(exc))
@@ -971,13 +1108,17 @@ def run(client: OciClient, cfg: Config) -> int:
         else:
             lines.append(f"{LABELS[shape]}：{state}")
     if DRY_RUN:
-        incomplete = errors or "pending" in states.values()
+        for shape in client.holds:
+            lines.append(f"{LABELS[shape]} 仍有待核实提醒")
+        incomplete = errors or "pending" in states.values() or bool(client.holds)
         return finish("dry_run_incomplete" if incomplete else "dry_run_ok", lines + ["未创建实例"])
     if complete and notices_ok:
         if disable_workflow():
             return finish("already_exists", lines + ["目标均为 RUNNING，已停用工作流"])
         lines.append("停用未确认，将重试")
         errors = True
+    if not HUNT_A1 and states.get(AMD_SHAPE) == "ready" and not complete and notices_ok:
+        return finish("amd_ready", lines + ["保留每小时定时复查，停止本轮自派发"])
     if HUNT_A1 and not HUNT_AMD and states[SHAPE] == "ready" and notices_ok:
         return finish("a1_ready", lines + ["AMD 已禁用，保留工作流"])
     if client.retry_after:
