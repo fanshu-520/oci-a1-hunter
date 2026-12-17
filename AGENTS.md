@@ -117,6 +117,11 @@ Kenny 已批准在当前正式轮跳过容量报告。AMD 直接 POST 创建，A
 
 Kenny 已授权 full access。出问题先自行修复，特别严重时向 Kenny 说明。
 
+排查 [HTTP 500](README.md#收到-http-500-后会不会重复下单) 时，按目标分别核对写请求响应、
+分项状态和机器人记录。容量不足的判断统一使用 `hunter/oci.py` 中的 `is_capacity_error`。
+禁止仅凭 HTTP 500、`InternalError` 或总体 `no_capacity` 解除待核实状态。
+修改重试逻辑时须覆盖明确容量不足可重试、未知 5xx 跨轮不重发和记录写入失败三种情况。
+
 1. 同时检查 [Actions](https://github.com/fanshu-520/oci-a1-hunter/actions/workflows/hunt.yml)
    和 [Issues](https://github.com/fanshu-520/oci-a1-hunter/issues)。核对 `main`、提交 SHA、
    正式轮输入和 `Check capacity and hunt enabled targets` 步骤。排队、dry run 和跳过的步骤
