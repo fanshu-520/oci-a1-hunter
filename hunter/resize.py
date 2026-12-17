@@ -81,11 +81,11 @@ class Journal:
             title = "A1 更新被拒绝，等待复查"
             note = "请保留记录，脚本将在退避后核对原 A1 规格与状态。"
         elif state == "pending":
-            title = "A1 原地扩容待核实，暂停重复提交"
+            title = "A1 原地扩容记录"
             note = ("请勿关闭。脚本会复查原实例。若长时间未完成，请核对 OCI 工作请求、"
                     "运行状态和实际规格。确认没有在途操作后再按 README 处理。")
         else:
-            title = "A1 原地扩容等待下次尝试"
+            title = "A1 原地扩容记录"
             note = reason + "已核实原实例仍按 1 OCPU / 6 GB 运行。"
         marker = f"{MARKER}{key}:{state}:{now}:{work} -->"
         payload = {"title": title, "body": f"{note}\n\n{marker}"}

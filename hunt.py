@@ -587,8 +587,8 @@ def write_record(client: OciClient, shape: str, *, active: bool, outcome: str = 
     number = record.number if record else client.idle_issues.get(shape)
     digest = ""
     if active:
-        title = f"{LABELS[shape]} 创建结果待核实，已暂停重复创建"
-        body = ("正在提交或核实创建请求。就绪后会自动关闭本提醒。"
+        title = f"{LABELS[shape]} 创建记录"
+        body = ("创建请求处理中，核实到 RUNNING 后才会发就绪通知并关闭本记录。"
                 "如需手动关闭，请先确认 OCI 中没有在途请求或对应实例。\n\n"
                 + hold_marker(shape))
         if shape in client.known_ids:
@@ -599,7 +599,7 @@ def write_record(client: OciClient, shape: str, *, active: bool, outcome: str = 
         body = ("请检查 OCI 配额与服务限制，核实没有在途创建。解决后关闭本提醒即可恢复。\n\n"
                 + idle_marker(shape) + "\n" + AMD_QUOTA)
     else:
-        title = f"{LABELS[shape]} 创建记录 · 等待下一次尝试"
+        title = f"{LABELS[shape]} 创建记录"
         reason = {"no_capacity": "OCI 返回主机容量不足。", "throttled": "OCI 限流（HTTP 429）。"}
         body = reason.get(outcome, "") + "上次请求未创建实例，后续尝试会更新本记录。\n\n" + idle_marker(shape)
 

@@ -22,7 +22,7 @@ OCI 会重启运行中的实例。请先确认备份、可接受的停机时间�
 在 [Actions](https://github.com/fanshu-520/oci-a1-hunter/actions/workflows/hunt.yml)
 找到 `正式抢机 · main`，确认 `Check capacity and hunt enabled targets` 步骤正在执行。
 再看[机器人 Issue](https://github.com/fanshu-520/oci-a1-hunter/issues?q=is%3Aissue+author%3Agithub-actions%5Bbot%5D)。
-“等待下一次尝试”表示上次请求被明确拒绝，“待核实”表示禁止重复下单。
+创建/扩容记录 Issue 只作内部防重复记录，标题不随每次尝试变化；只有核实到 RUNNING 才发就绪通知。
 AMD 就绪通知和 A1 扩容成功通知分别确认对应实例的 `RUNNING` 状态。公网 IP 请到 OCI 控制台查看。
 
 ## 运行方式
