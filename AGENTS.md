@@ -84,7 +84,7 @@ Kenny 已批准在当前正式轮跳过容量报告。AMD 直接 POST 创建，A
   `OUT_OF_HOST_CAPACITY` 或 `AVAILABLE` 且数量为 0 表示无容量。新加坡的 `AVAILABLE` 可能
   省略 `availableCount` 或返回 `null`。历史模式预检 403 时正式轮可直接尝试创建。预检不作为就绪证据。
 - 创建前复查实例，先保存并验证 `github-actions[bot]` 的开放待核实 Issue，再发起请求。
-  同一请求保持稳定的 `opc-retry-token`。明确因无容量拒绝后将记录改为“等待下一次尝试”，
+  同一请求保持稳定的 `opc-retry-token`。记录 Issue 标题保持不变、不随每次尝试翻牌，只有核实到 RUNNING 才发就绪通知；
   后续复用同一条 Issue。未确认写入时禁止下单。不要在公开内容中写入 OCID 或令牌。
 - 请求已受理、超时、普通 5xx 或冲突结果不明时，保留待核实标记，禁止重发。本轮有 ID 时按原 ID 复查，跨轮用 ID 的 SHA-256
   摘要核对。旧版无摘要提醒仍应阻止下单。短暂空列表、单次 404 或 `PROVISIONING`
