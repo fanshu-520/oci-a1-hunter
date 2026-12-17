@@ -1,4 +1,4 @@
-"""Stage two of the hunt: resize the original A1 in place, never replace it."""
+"""Resize the original A1 in place after the AMD check, never replace it."""
 
 from __future__ import annotations
 
@@ -57,6 +57,10 @@ def read_record(issues: list[dict]) -> Record | None:
     return record
 
 
+def success_marker(instance_id: str) -> str:
+    return f"<!-- oci-a1-hunter:resized-4x24:{digest(instance_id)} -->"
+
+
 @dataclass
 class Journal:
     api: Callable
@@ -91,13 +95,15 @@ class Journal:
             raise HuntError("无法确认 A1 扩容记录写入结果，暂停提交并核实")
         self.record = Record(issue["number"], key, state, now, work)
 
-    def finish(self, instance_id: str) -> None:
-        marker = f"<!-- oci-a1-hunter:resized-4x24:{digest(instance_id)} -->"
+    def finish(self, instance_id: str, *, amd_ready: bool) -> None:
+        marker = success_marker(instance_id)
         if not find_marker(self.api, self.path, marker):
+            note = ("AMD 已就绪，确认工作流停用后按 README 收尾。" if amd_ready else
+                    "仍在等待 AMD，工作流会继续抢机，请保留 API 密钥。")
             payload = {
                 "title": f"新加坡 A1 已达到 4 OCPU / 24 GB：{DISPLAY_NAME}",
                 "body": f"`{DISPLAY_NAME}` · `{SHAPE}` · 4 OCPU / 24 GB · `RUNNING`\n\n"
-                        f"AMD 已就绪。请核对应用、账单和区间配额，确认工作流停用后按 README 收尾。\n\n{marker}",
+                        f"请核对应用、账单和区间配额。{note}\n\n{marker}",
             }
             if self.api("POST", self.path, payload)[0] != 201:
                 raise HuntError("A1 扩容成功通知未确认，将重试通知")
@@ -153,18 +159,22 @@ def work_status(client: OciClient, cfg: Config, instance_id: str, work: str) -> 
     return "UNKNOWN"
 
 
-def pair_matches(client: OciClient, cfg: Config, a1_id: str, amd_id: str, expected: tuple) -> bool:
+def snapshot_matches(client: OciClient, cfg: Config, a1_id: str, amd_id: str | None, expected: tuple) -> bool:
+    """An absent AMD must still be absent. A ready one must still be the same instance."""
     current = inventory(client, cfg)
     a1, amd = existing_a1(current), existing_amd(current)
-    return (classify(amd, AMD_SHAPE) == "ready" and amd[0]["id"] == amd_id
-            and len(a1) == 1 and a1[0]["id"] == a1_id and a1_id != amd_id
+    amd_unchanged = not amd if amd_id is None else (
+        classify(amd, AMD_SHAPE) == "ready" and amd[0]["id"] == amd_id
+    )
+    return (amd_unchanged and len(a1) == 1 and a1[0]["id"] == a1_id and a1_id != amd_id
             and a1[0]["shape"] == SHAPE and a1[0]["displayName"] == DISPLAY_NAME
             and a1[0].get("lifecycleState") == "RUNNING" and size(a1[0]) == expected)
 
 
-def step(client: OciClient, cfg: Config, instance_id: str, amd_id: str, *,
-         journal: Journal, guard: Callable, dry_run: bool, precheck: bool) -> tuple[str, str]:
-    """One observation or at most one conditional PUT per runner, after AMD notification."""
+def step(client: OciClient, cfg: Config, instance_id: str, amd_id: str | None, *,
+         journal: Journal, guard: Callable, dry_run: bool, precheck: bool,
+         already_notified: bool) -> tuple[str, str]:
+    """Observe an existing update or submit at most one conditional PUT per runner."""
     record = journal.record
     write = mode() == "apply" and not dry_run
     if record and record.instance != digest(instance_id):
@@ -193,13 +203,15 @@ def step(client: OciClient, cfg: Config, instance_id: str, amd_id: str, *,
                 return "resize_review", "扩容工作请求尚未确认成功，请核实 OCI 状态"
             return "pending", "等待原扩容工作请求成功，不重复提交"
     if size(original) == TARGET:
-        if not pair_matches(client, cfg, instance_id, amd_id, TARGET):
+        if not snapshot_matches(client, cfg, instance_id, amd_id, TARGET):
             return "pending", "等待实例清单与 4/24 运行状态一致"
         if not write:
             return "resize_plan", "A1 已按 4/24 运行，只读检查不执行收尾"
         guard()
-        journal.finish(instance_id)
+        journal.finish(instance_id, amd_ready=amd_id is not None)
         return "resized", "已复查原 A1 为 4 OCPU / 24 GB 且 RUNNING，扩容通知已确认"
+    if already_notified:
+        return "resize_review", "原实例与此前扩容成功记录不符，禁止再次提交"
     if size(original) != SOURCE:
         return "resize_review", "原 A1 未处于约定的 1/6 或 4/24 规格，禁止更新"
     if record and record.state == "rejected":
@@ -219,13 +231,14 @@ def step(client: OciClient, cfg: Config, instance_id: str, amd_id: str, *,
     check_root_a1(client, cfg)
     target = {"ocpus": TARGET[0], "memoryInGBs": TARGET[1]}
     availability = capacity_report(client, cfg, ad, SHAPE, target)
+    print(f"A1 4/24 容量预检：{availability}")
     if not write:
         return "resize_plan", f"扩容只读预检 4/24：{availability}，未提交更新"
     if availability != "available":
         return "no_capacity", "原可用域暂无 4/24 容量，保持 1/6 运行"
 
     # Re-read both targets immediately before committing this single change.
-    if not pair_matches(client, cfg, instance_id, amd_id, SOURCE):
+    if not snapshot_matches(client, cfg, instance_id, amd_id, SOURCE):
         return "resize_review", "提交前实例清单已变化，取消本次扩容"
     guard()
     journal.save(instance_id, "pending")

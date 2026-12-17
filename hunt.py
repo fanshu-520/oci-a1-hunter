@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hunt one AMD E2.1.Micro in ap-singapore-1. A1 is already provisioned.
+"""Check AMD first, then independently resize the existing Singapore A1.
 
 Only a fresh inventory can confirm completion. Treat ambiguous submissions as
 pending until reconciliation, and fail closed on incomplete cost checks.
@@ -18,7 +18,7 @@ import urllib.parse
 from pathlib import Path
 
 from hunter import resize
-from hunter.github import bot_issue, find_marker, github_api
+from hunter.github import bot_history, bot_issue, find_marker, github_api
 from hunter.oci import (
     A1_TIERS, AMD_DISPLAY_NAME, AMD_SHAPE, BOOT_VOLUME_GBS, DISPLAY_NAME, IAAS_HOST,
     IDENTITY_HOST, LABELS, MEMORY_GBS, OCPUS, REGION, RETRY_SECONDS, SHAPE, TARGETS,
@@ -40,6 +40,9 @@ CAPACITY_PRECHECK = os.environ.get("OCI_CAPACITY_PRECHECK", "true").strip().lowe
 # internally: keep retrying while there is no capacity, up to this many
 # minutes (0 = single attempt, the default for manual/dry runs).
 LOOP_MINUTES = float(os.environ.get("HUNT_LOOP_MINUTES", "0") or 0)
+TARGET_GAP_SECONDS = 5
+AMD_READY = "<!-- oci-a1-hunter:ready-AMD -->"
+NOTICE_MARKERS = re.compile(r"<!-- oci-a1-hunter:(?:resized-4x24:)?[a-f0-9]{64} -->")
 LAST_STATUS = ""
 
 
@@ -228,11 +231,13 @@ def notify_ready(shape: str, display_name: str, instance: dict, final: bool) -> 
     # Never put the OCID in a public issue. A lost POST response is reconciled
     # by checking bot-authored issues, including closed ones, before each write.
     marker = ready_marker(instance_id)
+    if shape == AMD_SHAPE:
+        marker += "\n" + AMD_READY
     complete = "<!-- oci-a1-hunter:complete -->"
     if final:
         note = f"两台实例均已运行。请查看运行摘要，确认工作流停用后按 README 清单收尾。\n\n{complete}"
     elif not HUNT_A1 and shape == AMD_SHAPE and resize.mode() != "off":
-        note = "AMD 已就绪。下一步核对原 A1 的扩容条件。请先保留 API 密钥，等待扩容结果。"
+        note = "AMD 已就绪。请查看运行摘要和 A1 扩容通知，工作流停用前请保留 API 密钥。"
     elif not HUNT_A1 and shape == AMD_SHAPE:
         note = "AMD 已就绪。A1 已暂停检测，尚未满足自动停用条件，请核实实例与待核实提醒，暂时保留 API 密钥。"
     else:
@@ -456,25 +461,34 @@ def idle_marker(shape: str) -> str:
     return f"<!-- oci-a1-hunter:idle-{LABELS[shape]} -->"
 
 
-def read_holds(client: OciClient) -> dict[str, LaunchRecord]:
-    """Read only records authored by the repository's Actions bot."""
+def read_holds(client: OciClient, notices: set[str]) -> dict[str, LaunchRecord]:
+    """One snapshot for both targets. Closed notices count, closed holds do not."""
     if not os.environ.get("GITHUB_ACTIONS"):
         return {}
     path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues"
-    status, issues = github_api("GET", f"{path}?creator=github-actions%5Bbot%5D&state=open&per_page=100")
-    if status != 200 or not isinstance(issues, list) or len(issues) >= 100:
-        raise HuntError("无法确认是否有待核实的创建请求，暂停创建")
-    current = resize.read_record(issues)
-    previous = client.resize_record
-    if previous and not current:
-        status, item = github_api("GET", f"{path}/{previous.number}")
-        if status != 200 or not isinstance(item, dict) or item.get("state") != "closed":
-            raise HuntError("无法确认原 A1 扩容记录已关闭，暂停写入")
-    client.resize_record = current
+    issues = []
+    for issue in bot_history(github_api, path):
+        body = issue.get("body") or ""
+        markers = NOTICE_MARKERS.findall(body)
+        notices.update(markers)
+        # Older AMD notices only carry the instance digest and the public shape.
+        if markers and (AMD_READY in body or f"- 规格：`{AMD_SHAPE}`" in body):
+            notices.add(AMD_READY)
+        if issue.get("state") != "closed":
+            issues.append(issue)
+    # A damaged resize record blocks A1 writes and shutdown, not the AMD hunt.
+    try:
+        current = resize.read_record(issues)
+        previous = client.resize_record
+        if previous and not current:
+            status, item = github_api("GET", f"{path}/{previous.number}")
+            if status != 200 or not isinstance(item, dict) or item.get("state") != "closed":
+                raise HuntError("无法确认原 A1 扩容记录已关闭")
+        client.resize_record = current
+    except HuntError as exc:
+        client.resize_problem = str(exc)
     records = {}
     for issue in issues:
-        if not bot_issue(issue):
-            continue
         body = issue.get("body") or ""
         for shape in TARGETS:
             if hold_marker(shape) in body:
@@ -487,8 +501,9 @@ def read_holds(client: OciClient) -> dict[str, LaunchRecord]:
     return records
 
 
-def refresh_holds(client: OciClient) -> None:
-    records = read_holds(client)
+def refresh_holds(client: OciClient) -> set[str]:
+    notices = set()
+    records = read_holds(client, notices)
     client.idle_issues = {s: r.number for s, r in records.items() if not r.active}
     holds = {s: r for s, r in records.items() if r.active}
     # A missing list item alone is not sufficient evidence of a manual resolution.
@@ -508,6 +523,7 @@ def refresh_holds(client: OciClient) -> None:
         else:
             holds[shape] = previous
     client.holds = holds
+    return notices
 
 
 def write_record(client: OciClient, shape: str, *, active: bool) -> bool:
@@ -666,28 +682,45 @@ def finish(status: str, lines: list[str]) -> int:
     return 2 if status == "dry_run_incomplete" else 0
 
 
-def run_resize(client: OciClient, cfg: Config, instances: list[dict], amd_id: str, lines: list[str]) -> int:
-    """Called only once AMD is ready and launch records and notifications are settled."""
+def run_resize(client: OciClient, cfg: Config, instances: list[dict], amd_id: str | None,
+               notices: set[str], lines: list[str]) -> int:
+    """None means AMD was checked but is still absent. Never stop its retry chain."""
     a1 = existing_a1(instances)
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     path = f"/repos/{repo}/issues"
     journal = resize.Journal(github_api, path, client.resize_record)
     try:
-        if client.holds or client.pending:
+        if client.resize_problem:
+            status, note = "resize_review", client.resize_problem
+        elif client.holds or client.pending:
             status, note = "resize_review", "仍有创建请求待核实"
         elif (len(a1) != 1 or a1[0].get("shape") != SHAPE or a1[0].get("displayName") != DISPLAY_NAME
               or not a1[0]["id"].strip() or a1[0]["id"] == amd_id or "/" not in repo
-              or not find_notice(path, a1[0]["id"])):
+              or ready_marker(a1[0]["id"]) not in notices):
             status, note = "resize_review", "无法确认唯一的原 A1 及其就绪通知"
         else:
-            status, note = resize.step(
-                client, cfg, a1[0]["id"], amd_id, journal=journal, guard=require_live_writer,
-                dry_run=DRY_RUN, precheck=CAPACITY_PRECHECK,
-            )
-        lines.append(f"A1：{note}")
+            original = a1[0]
+            # A completed upgrade is not an instruction to resize again after a manual rollback.
+            done = resize.success_marker(original["id"]) in notices
+            if done and resize.size(original) != resize.TARGET:
+                status, note = "resize_review", "曾确认扩容完成，当前规格已变化，禁止再次提交"
+            elif (done and amd_id is None and not journal.record
+                  and original.get("lifecycleState") == "RUNNING"):
+                status, note = "resized", "原 A1 已确认 4/24，继续等待 AMD"
+            else:
+                time.sleep(TARGET_GAP_SECONDS)
+                status, note = resize.step(
+                    client, cfg, original["id"], amd_id, journal=journal, guard=require_live_writer,
+                    dry_run=DRY_RUN, precheck=CAPACITY_PRECHECK, already_notified=done,
+                )
+        lines.append(f"A1 扩容：{status}，{note}")
         if DRY_RUN:
-            result = "dry_run_ok" if status == "resize_plan" else "dry_run_incomplete"
+            result = "dry_run_ok" if status in ("resize_plan", "resized") else "dry_run_incomplete"
             return finish(result, lines + ["未创建或修改实例"])
+        if amd_id is None:
+            # Only the combined result controls the loop and the next workflow dispatch.
+            overall = status if status in RETRY_STATES else "no_capacity"
+            return finish(overall, lines + ["AMD 尚未就绪，继续优先检查 AMD"])
         if status == "resized":
             require_live_writer()
             if not disable_workflow():
@@ -709,19 +742,19 @@ def run(client: OciClient, cfg: Config) -> int:
     if resizing and (HUNT_A1 or not HUNT_AMD):
         raise HuntError("扩容模式必须关闭 A1 新建并启用 AMD")
     client.retry_after = 0
+    client.resize_problem = ""
     lines = [] if HUNT_A1 else [f"A1 新建已暂停，扩容模式 {mode}"]
     try:
         instances = inventory(client, cfg)
-        refresh_holds(client)
+        notices = refresh_holds(client)
     except HuntError as exc:
         status = "rate_limited" if client.retry_after else "retry"
         return finish("dry_run_incomplete" if DRY_RUN else status, [str(exc)])
 
-    if client.resize_record and client.resize_record.state != "idle":
-        amd = existing_amd(instances)
-        if not resizing or classify(amd, AMD_SHAPE) != "ready":
-            return finish("dry_run_incomplete" if DRY_RUN else "resize_review",
-                          lines + ["A1 扩容正在核实，当前模式或 AMD 状态不允许继续操作"])
+    unresolved_resize = client.resize_problem or (client.resize_record and client.resize_record.state != "idle")
+    if not resizing and unresolved_resize and (HUNT_A1 or existing_amd(instances)):
+        return finish("dry_run_incomplete" if DRY_RUN else "resize_review",
+                      lines + ["请先核实未决 A1 扩容记录，禁止提前停用"])
     found = {}
     if HUNT_A1:
         found[SHAPE] = existing_a1(instances)
@@ -736,6 +769,11 @@ def run(client: OciClient, cfg: Config) -> int:
                 return finish("dry_run_incomplete" if DRY_RUN else "rate_limited", [str(exc)])
             lines.append(f"{LABELS[shape]}：{exc}")
             states[shape] = "pending"
+    # A new runner has no in-memory IDs. A previously notified AMD disappearing
+    # must not be mistaken for a tenancy which never obtained one.
+    if states.get(AMD_SHAPE) == "missing" and AMD_READY in notices:
+        return finish("dry_run_incomplete" if DRY_RUN else "resize_review",
+                      lines + ["AMD 曾就绪但当前清单缺失，请人工核对，禁止补建"])
     if HUNT_A1 and HUNT_AMD and found[SHAPE] and found[AMD_SHAPE]:
         if {i.get("id") for i in found[SHAPE]} & {i.get("id") for i in found[AMD_SHAPE]}:
             states = dict.fromkeys(found, "conflict")
@@ -747,12 +785,7 @@ def run(client: OciClient, cfg: Config) -> int:
         complete = (SHAPE not in client.holds and classify(a1, SHAPE) == "ready"
                     and a1[0]["id"] != found[AMD_SHAPE][0]["id"])
         if complete and os.environ.get("GITHUB_ACTIONS"):
-            path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues"
-            try:
-                complete = find_notice(path, a1[0]["id"]) is not None
-            except HuntError as exc:
-                lines.append(str(exc))
-                complete = notices_ok = False
+            complete = ready_marker(a1[0]["id"]) in notices
         if not complete:
             lines.append("AMD 已就绪，尚无法确认两台均已就绪，请核实 A1 及原就绪通知")
     if not DRY_RUN:
@@ -816,8 +849,12 @@ def run(client: OciClient, cfg: Config) -> int:
             return finish("dry_run_incomplete", lines)
         if states.get(AMD_SHAPE) == "ready" and notices_ok:
             return finish("resize_review", lines)
-    if resizing and states.get(AMD_SHAPE) == "ready" and notices_ok:
-        return run_resize(client, cfg, instances, found[AMD_SHAPE][0]["id"], lines)
+    if mode in ("plan", "apply") and not errors and not client.retry_after:
+        amd_state = states[AMD_SHAPE]
+        if amd_state == "ready":
+            return run_resize(client, cfg, instances, found[AMD_SHAPE][0]["id"], notices, lines)
+        if amd_state == "no_capacity" or (DRY_RUN and amd_state == "checked"):
+            return run_resize(client, cfg, instances, None, notices, lines)
     if DRY_RUN:
         for shape in client.holds:
             lines.append(f"{LABELS[shape]} 仍有待核实提醒")

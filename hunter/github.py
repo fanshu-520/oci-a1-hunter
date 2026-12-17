@@ -4,6 +4,7 @@ import json
 import os
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 
 from .oci import HuntError, NoRedirect, parse_json
 
@@ -38,15 +39,18 @@ def bot_issue(issue: dict) -> bool:
     return "pull_request" not in issue and (issue.get("user") or {}).get("login") == "github-actions[bot]"
 
 
-def find_marker(api, path: str, marker: str) -> dict | None:
-    """Also check closed notifications, without reopening or modifying them."""
+def bot_history(api, path: str) -> Iterator[dict]:
+    """Read bot-authored notifications, including closed ones. Fail on truncation."""
     for page in range(1, 21):
-        status, issues = api("GET", f"{path}?state=all&per_page=100&page={page}")
-        if status != 200 or not isinstance(issues, list):
-            raise HuntError(f"查询 GitHub 就绪通知失败（HTTP {status}）")
-        for issue in issues:
-            if bot_issue(issue) and marker in (issue.get("body") or ""):
-                return issue
+        url = f"{path}?creator=github-actions%5Bbot%5D&state=all&per_page=100&page={page}"
+        status, issues = api("GET", url)
+        if status != 200 or not isinstance(issues, list) or not all(isinstance(i, dict) for i in issues):
+            raise HuntError(f"查询机器人记录失败（HTTP {status}）")
+        yield from (issue for issue in issues if bot_issue(issue))
         if len(issues) < 100:
-            return None
-    raise HuntError("GitHub Issue 列表未查完，跳过本次通知以免重复")
+            return
+    raise HuntError("GitHub Issue 列表未查完，暂停操作以免重复")
+
+
+def find_marker(api, path: str, marker: str) -> dict | None:
+    return next((i for i in bot_history(api, path) if marker in (i.get("body") or "")), None)

@@ -1,4 +1,4 @@
-"""End-to-end AMD → A1 transitions using in-memory OCI and GitHub endpoints."""
+"""AMD-first scheduling with in-memory OCI and GitHub endpoints."""
 
 import os
 import tempfile
@@ -59,6 +59,7 @@ class ResizeTest(unittest.TestCase):
         }, clear=True))
         self.enterContext(patch.multiple(hunt, HUNT_A1=False, HUNT_AMD=True, DRY_RUN=False,
                                          CAPACITY_PRECHECK=True))
+        self.enterContext(patch.object(hunt.time, "sleep"))
         self.client = Cloud()
         self.issues = {2: self.issue(2, hunt.ready_marker(original()["id"]), "closed")}
         self.ref = "head"
