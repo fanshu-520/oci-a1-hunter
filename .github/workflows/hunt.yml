@@ -76,8 +76,8 @@ jobs:
           # A1 was provisioned at 1 OCPU / 6 GB. Only hunt one AMD Micro.
           HUNT_A1: "false"
           HUNT_AMD: "true"
-          # Only after AMD is RUNNING. plan never sends UpdateInstance.
-          A1_RESIZE_MODE: ${{ vars.A1_RESIZE_MODE || 'plan' }}
+          # Approved for this repository only. To pause, explicitly set the variable to plan.
+          A1_RESIZE_MODE: ${{ github.repository == 'fanshu-520/oci-a1-hunter' && (vars.A1_RESIZE_MODE || 'apply') || 'plan' }}
           HUNT_LOOP_MINUTES: "50"
           HUNT_RETRY_SECONDS: "120"
           HUNT_RESERVED_STORAGE_GBS: ${{ vars.HUNT_RESERVED_STORAGE_GBS }}

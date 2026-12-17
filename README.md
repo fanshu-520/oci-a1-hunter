@@ -9,7 +9,7 @@ AMD 未确认运行前，脚本不查询 A1 容量、不更新 A1。没有任何
 | 2 | `kenny-a1-sg` | `VM.Standard.A1.Flex`，从 1 OCPU / 6 GB 升至 4 OCPU / 24 GB | AMD 已运行、通知成功、创建记录已处理，且 A1 与[原就绪通知 #2](https://github.com/fanshu-520/oci-a1-hunter/issues/2)匹配 |
 
 [工作流](.github/workflows/hunt.yml) 保持 `HUNT_A1=false`、`HUNT_AMD=true`。A1 的新建开关与扩容开关独立。
-扩容默认 `plan`，只读检查。只有 `A1_RESIZE_MODE=apply` 的正式轮可以提交原地更新。
+本仓库已启用 `apply`。只有 `main` 正式轮可在 AMD 就绪且检查通过后提交原地更新。
 OCI 会重启运行中的实例。请先确认备份、可接受的停机时间、租户用量与计费规则。
 详见[扩容与异常恢复](docs/resize.md)。
 
@@ -144,11 +144,13 @@ set block-storage quota total-storage-gb to 200 in compartment a1-hunter
 | `OCI_AVAILABILITY_DOMAIN` | 否 | 当前自动查询（新加坡只有一个可用域） |
 
 在 **Settings → Secrets and variables → Actions → Variables** 中配置仓库变量。变更在新轮开始时读取。
+本仓库工作流未设置或清空 `A1_RESIZE_MODE` 时使用 `apply`。**暂停扩容请显式设为 `plan`，不要删除变量。**
+其他仓库运行此工作流时使用 `plan`。直接运行脚本默认 `plan`，手动 dry run 始终只读。
 
 | `A1_RESIZE_MODE` | AMD 就绪后的行为 |
 | --- | --- |
-| `plan`（默认） | 只核实 A1 和容量。不会发送更新。 |
-| `apply` | 允许原地升至 4/24，OCI 可能重启实例。只在已确认费用及停机风险后使用。 |
+| `plan` | 只核实 A1 和容量。不会发送更新。 |
+| `apply`（本仓库默认） | 允许原地升至 4/24，运行中的实例会重启。 |
 | `off` | 关闭扩容，按原流程确认两台运行后停用。未决扩容须先核实。 |
 
 `HUNT_RESERVED_STORAGE_GBS` 取值为 0–200 的整数，默认 0。其他区间的卷用量需要手动预留并随用量更新。
@@ -214,6 +216,7 @@ make actionlint  # 工作流静态检查，需要本地安装 actionlint
 ## TODO 待办
 
 - [x] 实现 AMD 优先、现有 A1 从 1/6 原地更新到 4/24，隔离新建、扩容与通知记录。
+- [x] 在本仓库启用 AMD 就绪后的自动扩容。
 - [ ] 确认 AMD 实际就绪，核对 PAYG 用量、重启安排及 A1 扩容结果。以原实例 ID 和 4/24 运行状态为准。
 - [ ] 扩容后复核应用、账单、临时配额余量和密钥清理。
 

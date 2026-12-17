@@ -12,7 +12,8 @@
 3. 确认备份可恢复，应用可承受重启。Oracle 的[改规格说明](https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/resizinginstances.htm)
    写明运行中的实例会重启。重启可能中断连接，容量不足或系统配置异常也可能影响恢复。
 4. 在仓库 **Settings → Secrets and variables → Actions → Variables** 配置 `A1_RESIZE_MODE`。
-   `plan` 只预检，`apply` 允许实际更新，`off` 退出扩容流程。保持 `HUNT_A1=false`。
+   本仓库已启用 `apply`。要保留只读预检，显式设置 `plan`。设为 `off` 则退出扩容流程。
+   **删除或清空变量会恢复 `apply`。** 其他仓库的工作流保持 `plan`。保持 `HUNT_A1=false`。
    GitHub 在新轮启动时读取变量。**修改变量不影响已运行的正式轮。** 手动 dry run 永远不写入。
 
 ## 阶段与防重复

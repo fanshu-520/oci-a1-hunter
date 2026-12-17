@@ -152,6 +152,14 @@ class ResizeTest(unittest.TestCase):
         self.assertFalse(self.client.updates)
         self.assertEqual(len(self.issues), 2)  # original A1 and normal AMD notices
 
+    def test_apply_dry_run_at_target_does_not_notify_or_disable(self):
+        self.client.extra = [original(4, 24)]
+        with patch.object(hunt, "DRY_RUN", True):
+            self.check("dry_run_ok")
+        self.assertTrue(all(call.args[0] == "GET" for call in self.api.call_args_list))
+        self.assertFalse(self.client.updates)
+        self.assertFalse(self.disabled)
+
     def test_positive_report_uses_original_domain_and_conditional_update_only(self):
         self.check("pending")
         self.assertEqual(self.client.launch_bodies, [])

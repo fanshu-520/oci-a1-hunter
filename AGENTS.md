@@ -20,7 +20,9 @@
 
 [工作流](.github/workflows/hunt.yml) 保持 `HUNT_A1=false`、`HUNT_AMD=true`。
 A1 新建逻辑和扩容互斥。AMD 未就绪时禁止顺带请求 A1 容量或尝试改规格。
-扩容默认 `plan`。Kenny 确认费用和重启风险后才允许 `apply`。模式变更下轮生效。
+Kenny 已确认潜在费用和重启风险，授权本仓库在 AMD 就绪后按 `apply` 原地更新这台 A1。
+工作流仅在本仓库默认 `apply`。如需暂停，显式设置仓库变量 `A1_RESIZE_MODE=plan`。
+删除变量会恢复自动扩容。变更下轮生效，dry run 始终只读。
 遵循[扩容与恢复手册](docs/resize.md)，不更新或重开原就绪通知。
 
 ## 硬性上限（PAYG 账号，超了真扣钱）
