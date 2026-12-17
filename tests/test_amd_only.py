@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import hunt
-from test_hunt import FakeClient, make_cfg, saved_issue
+from tests.fakes import FakeClient, make_cfg, saved_issue
 
 
 def small_a1(state="RUNNING", instance_id="a1"):
@@ -15,7 +15,7 @@ def small_a1(state="RUNNING", instance_id="a1"):
 
 class AmdOnlyTest(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, {}, clear=True))
+        self.enterContext(patch.dict(os.environ, {"A1_RESIZE_MODE": "off"}, clear=True))
         self.enterContext(patch.multiple(hunt, HUNT_A1=False, HUNT_AMD=True,
                                          DRY_RUN=False, CAPACITY_PRECHECK=True))
         self.notify = self.enterContext(patch.object(hunt, "notify_ready", return_value=True))
@@ -108,7 +108,7 @@ class ActionsAmdTest(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch.dict(os.environ, dict(
-            GITHUB_ACTIONS="true", GITHUB_REPOSITORY="owner/hunter",
+            A1_RESIZE_MODE="off", GITHUB_ACTIONS="true", GITHUB_REPOSITORY="owner/hunter",
             GITHUB_REF="refs/heads/main", GITHUB_SHA="current"), clear=True))
         self.enterContext(patch.multiple(hunt, HUNT_A1=False, HUNT_AMD=True,
                                          DRY_RUN=False, CAPACITY_PRECHECK=True))

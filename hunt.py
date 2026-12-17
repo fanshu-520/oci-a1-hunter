@@ -7,37 +7,25 @@ pending until reconciliation, and fail closed on incomplete cost checks.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import http.client
 import json
 import os
 import re
-import subprocess
 import tempfile
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
 
-REGION = "ap-singapore-1"
-SHAPE = "VM.Standard.A1.Flex"
-OCPUS = 2
-MEMORY_GBS = 12
-# Try the full Always Free size first; if the host has no room for it,
-# fall back to 1 OCPU / 6 GB in the same attempt (Kenny, 2026-12-16).
-# A 1/6 instance can be resized to 2/12 later when capacity allows.
-A1_TIERS = [(OCPUS, MEMORY_GBS), (1, 6)]
-BOOT_VOLUME_GBS = 50
-DISPLAY_NAME = os.environ.get("OCI_DISPLAY_NAME", "kenny-a1-sg").strip() or "kenny-a1-sg"
-AMD_SHAPE = "VM.Standard.E2.1.Micro"
-AMD_DISPLAY_NAME = (
-    os.environ.get("OCI_AMD_DISPLAY_NAME", "kenny-amd-sg").strip() or "kenny-amd-sg"
+from hunter import resize
+from hunter.github import bot_issue, find_marker, github_api
+from hunter.oci import (
+    A1_TIERS, AMD_DISPLAY_NAME, AMD_SHAPE, BOOT_VOLUME_GBS, DISPLAY_NAME, IAAS_HOST,
+    IDENTITY_HOST, LABELS, MEMORY_GBS, OCPUS, REGION, RETRY_SECONDS, SHAPE, TARGETS,
+    Config, HuntError, LaunchRecord, OciClient, capacity_report, check_root_a1, classify,
+    describe_error, existing_a1, existing_amd, inventory, is_capacity_error, throttled,
 )
+
 HUNT_AMD = os.environ.get("HUNT_AMD", "true").strip().lower() in {"1", "true", "yes"}
 HUNT_A1 = os.environ.get("HUNT_A1", "false").strip().lower() in {"1", "true", "yes"}
 OS_NAME = os.environ.get("OCI_OS_NAME", "Canonical Ubuntu").strip() or "Canonical Ubuntu"
@@ -52,35 +40,7 @@ CAPACITY_PRECHECK = os.environ.get("OCI_CAPACITY_PRECHECK", "true").strip().lowe
 # internally: keep retrying while there is no capacity, up to this many
 # minutes (0 = single attempt, the default for manual/dry runs).
 LOOP_MINUTES = float(os.environ.get("HUNT_LOOP_MINUTES", "0") or 0)
-RETRY_SECONDS = int(os.environ.get("HUNT_RETRY_SECONDS", "120") or 120)
 LAST_STATUS = ""
-
-IAAS_HOST = f"iaas.{REGION}.oraclecloud.com"
-IDENTITY_HOST = f"identity.{REGION}.oci.oraclecloud.com"
-
-
-class HuntError(RuntimeError):
-    pass
-
-
-@dataclass(frozen=True)
-class LaunchRecord:
-    number: int
-    digest: str = ""
-    active: bool = True
-
-
-@dataclass(frozen=True)
-class Config:
-    tenancy_ocid: str
-    user_ocid: str
-    fingerprint: str
-    private_key_pem: str
-    compartment_ocid: str
-    subnet_ocid: str
-    image_ocid: str
-    availability_domain: str
-    ssh_public_key: str
 
 
 def required_env(name: str) -> str:
@@ -151,6 +111,9 @@ def set_output(name: str, value: str) -> None:
     if path:
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(f"{name}={value}\n")
+            if name == "status":
+                retry = not DRY_RUN and value in RETRY_STATES
+                fh.write(f"continue_hunt={str(retry).lower()}\n")
 
 
 def write_summary(markdown: str) -> None:
@@ -158,169 +121,6 @@ def write_summary(markdown: str) -> None:
     if path:
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(markdown.rstrip() + "\n")
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
-        raise HuntError(f"OCI API 返回了重定向（HTTP {code}），已拒绝跟随")
-
-
-class OciClient:
-    def __init__(self, cfg: Config, key_path: Path):
-        self.cfg = cfg
-        self.key_path = key_path
-        self.opener = urllib.request.build_opener(NoRedirect())
-        self.retry_after = 0
-        self.pending: set[str] = set()
-        self.holds: dict[str, LaunchRecord] = {}
-        self.idle_issues: dict[str, int] = {}
-        self.known_ids: dict[str, str] = {}
-
-    def _sign(self, signing_string: str) -> str:
-        proc = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", str(self.key_path)],
-            input=signing_string.encode("utf-8"),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=15,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise HuntError("openssl 签名失败：私钥可能损坏或与指纹不匹配")
-        return base64.b64encode(proc.stdout).decode("ascii")
-
-    def request(
-        self,
-        method: str,
-        host: str,
-        path: str,
-        query: dict | None = None,
-        body: dict | None = None,
-        extra_headers: dict | None = None,
-    ) -> tuple[int, object, dict]:
-        query = {k: str(v) for k, v in (query or {}).items() if v not in (None, "")}
-        query_string = urllib.parse.urlencode(query)
-        target = path + (f"?{query_string}" if query_string else "")
-        url = f"https://{host}{target}"
-        date = format_datetime(datetime.now(timezone.utc), usegmt=True)
-
-        body_bytes = b""
-        signed_headers = ["date", "(request-target)", "host"]
-        signing_lines = [
-            f"date: {date}",
-            f"(request-target): {method.lower()} {target}",
-            f"host: {host}",
-        ]
-        headers = {
-            "date": date,
-            "host": host,
-            "accept": "application/json",
-            "user-agent": "oci-a1-hunter/1.0",
-        }
-        if method.upper() in {"POST", "PUT", "PATCH"}:
-            body_bytes = json.dumps(body or {}, separators=(",", ":")).encode("utf-8")
-            content_sha = base64.b64encode(hashlib.sha256(body_bytes).digest()).decode("ascii")
-            headers["content-type"] = "application/json"
-            headers["content-length"] = str(len(body_bytes))
-            headers["x-content-sha256"] = content_sha
-            signed_headers += ["content-length", "content-type", "x-content-sha256"]
-            signing_lines += [
-                f"content-length: {len(body_bytes)}",
-                "content-type: application/json",
-                f"x-content-sha256: {content_sha}",
-            ]
-
-        signature = self._sign("\n".join(signing_lines))
-        key_id = f"{self.cfg.tenancy_ocid}/{self.cfg.user_ocid}/{self.cfg.fingerprint}"
-        headers["authorization"] = (
-            'Signature version="1",'
-            f'keyId="{key_id}",'
-            'algorithm="rsa-sha256",'
-            f'headers="{" ".join(signed_headers)}",'
-            f'signature="{signature}"'
-        )
-        if extra_headers:
-            headers.update(extra_headers)
-
-        req = urllib.request.Request(
-            url,
-            data=body_bytes if method.upper() in {"POST", "PUT", "PATCH"} else None,
-            headers=headers,
-            method=method.upper(),
-        )
-        try:
-            try:
-                response = self.opener.open(req, timeout=30)
-            except urllib.error.HTTPError as exc:
-                response = exc
-            with response as resp:
-                return resp.status, parse_json(resp.read()), dict(resp.headers.items())
-        except (OSError, http.client.HTTPException) as exc:
-            raise HuntError(f"连接 OCI API 失败：{exc.__class__.__name__}") from exc
-
-    def list_all(
-        self, host: str, path: str, query: dict | None = None
-    ) -> list[dict]:
-        items: list[dict] = []
-        page = ""
-        for _ in range(20):
-            q = dict(query or {})
-            q.setdefault("limit", 100)
-            if page:
-                q["page"] = page
-            status, data, headers = self.request("GET", host, path, query=q)
-            if status == 429:
-                throttled(self, headers)
-            if status != 200 or not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
-                raise HuntError(f"OCI 列表请求失败：{describe_error(status, data)}")
-            items.extend(data)
-            page = next((v for k, v in headers.items() if k.lower() == "opc-next-page"), "")
-            if not page:
-                return items
-        raise HuntError("OCI 列表超过分页上限，无法确认结果完整")
-
-
-def parse_json(raw: bytes) -> object:
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8", errors="replace"))
-    except json.JSONDecodeError:
-        return {"message": raw.decode("utf-8", errors="replace")[:500]}
-
-
-PUBLIC_ERROR_CODES = {
-    "CannotParseRequest", "IncorrectState", "InternalError", "InvalidParameter",
-    "LimitExceeded", "MissingParameter", "NotAuthenticated", "NotAuthorized",
-    "NotAuthorizedOrNotFound", "NotFound", "QuotaExceeded", "ServiceUnavailable",
-    "TooManyRequests",
-}
-
-
-def describe_error(status: int, data: object) -> str:
-    # OCI error messages can echo request fields. Do not publish raw responses.
-    code = data.get("code") if isinstance(data, dict) else None
-    if isinstance(code, str) and code in PUBLIC_ERROR_CODES:
-        return f"HTTP {status} {code}"
-    return f"HTTP {status}"
-
-
-def check_root_a1(client: OciClient, cfg: Config) -> None:
-    """A1 instances in the root compartment share this tenancy's allowance."""
-    try:
-        instances = client.list_all(
-            IAAS_HOST, "/20160918/instances", {"compartmentId": cfg.tenancy_ocid}
-        )
-    except HuntError as exc:
-        raise HuntError(f"无法核实根区间的 A1 用量：{exc}") from exc
-    for inst in instances:
-        if str(inst.get("lifecycleState")).upper() == "TERMINATED":
-            continue
-        shape = inst.get("shape")
-        if not isinstance(shape, str) or not shape.strip():
-            raise HuntError("根区间实例规格未知，无法核实 A1 用量")
-        if shape == SHAPE:
-            raise HuntError("根区间已有 A1，暂停创建 A1 以免超额")
 
 
 def check_storage(client: OciClient, cfg: Config, ad: str, missing: int) -> None:
@@ -349,31 +149,6 @@ def check_storage(client: OciClient, cfg: Config, ad: str, missing: int) -> None
         raise HuntError("启动卷、块卷、区间外预留与计划新增量之和超过 200 GB，暂停创建")
 
 
-def is_capacity_error(status: int, data: object) -> bool:
-    if status not in (400, 409, 500, 503) or not isinstance(data, dict):
-        return False
-    if data.get("code") in ("OutOfHostCapacity", "OutOfCapacity"):
-        return True
-    text = str(data.get("message", "")).lower()
-    return "out of host capacity" in text or "out of capacity" in text
-
-
-def active_instances(instances: list[dict]) -> list[dict]:
-    return [
-        inst
-        for inst in instances
-        if str(inst.get("lifecycleState", "")).upper() != "TERMINATED"
-    ]
-
-
-def existing_a1(instances: list[dict]) -> list[dict]:
-    return [
-        inst
-        for inst in active_instances(instances)
-        if inst.get("shape") == SHAPE or inst.get("displayName") == DISPLAY_NAME
-    ]
-
-
 def choose_subnet(subnets: list[dict]) -> dict:
     public = [
         s
@@ -396,14 +171,6 @@ def choose_subnet(subnets: list[dict]) -> dict:
         "找到多个公网子网，无法自动判断用哪个。"
         "请把选定的子网 OCID 填到 GitHub Secret OCI_SUBNET_OCID"
     )
-
-
-def existing_amd(instances: list[dict]) -> list[dict]:
-    return [
-        inst
-        for inst in active_instances(instances)
-        if inst.get("shape") == AMD_SHAPE or inst.get("displayName") == AMD_DISPLAY_NAME
-    ]
 
 
 def choose_image(images: list[dict], arch: str = "arm") -> dict:
@@ -433,53 +200,12 @@ def choose_image(images: list[dict], arch: str = "arm") -> dict:
     return matching[0]
 
 
-def github_api(method: str, path: str, body: dict | None = None) -> tuple[int, object]:
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if not token:
-        return 0, {}
-    req = urllib.request.Request(
-        f"https://api.github.com{path}",
-        data=json.dumps(body).encode("utf-8") if body is not None else None,
-        headers={
-            "authorization": f"Bearer {token}",
-            "accept": "application/vnd.github+json",
-            "content-type": "application/json",
-            "user-agent": "oci-a1-hunter/1.0",
-            "x-github-api-version": "2022-11-28",
-        },
-        method=method,
-    )
-    opener = urllib.request.build_opener(NoRedirect())
-    try:
-        with opener.open(req, timeout=30) as resp:
-            return resp.status, parse_json(resp.read())
-    except urllib.error.HTTPError as exc:
-        return exc.code, {}
-    except Exception:
-        return 0, {}
-
-
-def bot_issue(issue: dict) -> bool:
-    return "pull_request" not in issue and (issue.get("user") or {}).get("login") == "github-actions[bot]"
-
-
 def ready_marker(instance_id: str) -> str:
     return f"<!-- oci-a1-hunter:{hashlib.sha256(instance_id.encode()).hexdigest()} -->"
 
 
 def find_notice(path: str, instance_id: str) -> dict | None:
-    """Also check closed notifications, without reopening or modifying them."""
-    marker = ready_marker(instance_id)
-    for page in range(1, 21):
-        status, issues = github_api("GET", f"{path}?state=all&per_page=100&page={page}")
-        if status != 200 or not isinstance(issues, list):
-            raise HuntError(f"查询 GitHub 就绪通知失败（HTTP {status}）")
-        for issue in issues:
-            if bot_issue(issue) and marker in (issue.get("body") or ""):
-                return issue
-        if len(issues) < 100:
-            return None
-    raise HuntError("GitHub Issue 列表未查完，跳过本次通知以免重复")
+    return find_marker(github_api, path, ready_marker(instance_id))
 
 
 def notify_ready(shape: str, display_name: str, instance: dict, final: bool) -> bool:
@@ -505,6 +231,8 @@ def notify_ready(shape: str, display_name: str, instance: dict, final: bool) -> 
     complete = "<!-- oci-a1-hunter:complete -->"
     if final:
         note = f"两台实例均已运行。请查看运行摘要，确认工作流停用后按 README 清单收尾。\n\n{complete}"
+    elif not HUNT_A1 and shape == AMD_SHAPE and resize.mode() != "off":
+        note = "AMD 已就绪。下一步核对原 A1 的扩容条件。请先保留 API 密钥，等待扩容结果。"
     elif not HUNT_A1 and shape == AMD_SHAPE:
         note = "AMD 已就绪。A1 已暂停检测，尚未满足自动停用条件，请核实实例与待核实提醒，暂时保留 API 密钥。"
     else:
@@ -550,7 +278,7 @@ def main() -> int:
     cfg = load_config()
     print(
         f"区域 {REGION}"
-        + (f"，A1 {SHAPE} {OCPUS} OCPU / {MEMORY_GBS} GB" if HUNT_A1 else "，A1 已暂停检测")
+        + (f"，A1 {SHAPE} {OCPUS} OCPU / {MEMORY_GBS} GB" if HUNT_A1 else f"，A1 新建已暂停，扩容模式 {resize.mode()}")
         + (f"，AMD {AMD_SHAPE} 1/8 OCPU / 1 GB" if HUNT_AMD else "")
         + f"，启动盘各 {BOOT_VOLUME_GBS} GB"
     )
@@ -598,40 +326,7 @@ def capacity_status(
         if DRY_RUN:
             raise HuntError("容量预检被禁用")
         return "unknown"
-    availability_req: dict = {"instanceShape": shape}
-    if shape_config:
-        availability_req["instanceShapeConfig"] = shape_config
-    status, data, headers = client.request(
-        "POST",
-        IAAS_HOST,
-        "/20160918/computeCapacityReports",
-        body={
-            "availabilityDomain": ad,
-            "compartmentId": cfg.tenancy_ocid,
-            "shapeAvailabilities": [availability_req],
-        },
-    )
-    if status == 429:
-        throttled(client, headers)
-    if status == 403 and not DRY_RUN:
-        print("::warning::无权限获取容量报告，将以实际创建响应为准。")
-        return "unknown"
-    if status != 200 or not isinstance(data, dict):
-        raise HuntError(f"容量预检失败：{describe_error(status, data)}")
-    items = data.get("shapeAvailabilities")
-    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
-        raise HuntError("容量报告缺少有效的规格数据")
-    availability = items[0].get("availabilityStatus")
-    count = items[0].get("availableCount")
-    if availability == "OUT_OF_HOST_CAPACITY":
-        return "no_capacity"
-    if availability == "HARDWARE_NOT_SUPPORTED":
-        raise HuntError("该可用域不支持此规格")
-    # Singapore reports AVAILABLE without availableCount. Only an explicit zero
-    # rules out an attempt. Instance readiness still requires a fresh RUNNING record.
-    if availability != "AVAILABLE" or (count is not None and (type(count) is not int or count < 0)):
-        raise HuntError("容量报告状态或数量不明确")
-    return "no_capacity" if count == 0 else "available"
+    return capacity_report(client, cfg, ad, shape, shape_config, allow_forbidden=not DRY_RUN)
 
 
 def discover_image(
@@ -733,21 +428,6 @@ def launch_instance(
 
 
 RETRY_STATES = {"no_capacity", "rate_limited", "pending", "retry"}
-TARGETS = {SHAPE: DISPLAY_NAME, AMD_SHAPE: AMD_DISPLAY_NAME}
-LABELS = {SHAPE: "A1", AMD_SHAPE: "AMD"}
-
-
-def throttled(client: OciClient, headers: dict) -> None:
-    value = next((str(v) for k, v in headers.items() if k.lower() == "retry-after"), "")
-    try:
-        if value.isdecimal():
-            seconds = int(value)
-        else:
-            seconds = int(parsedate_to_datetime(value).timestamp() - time.time()) + 1
-    except (ValueError, TypeError, OverflowError):
-        seconds = RETRY_SECONDS
-    client.retry_after = max(1, seconds, RETRY_SECONDS)
-    raise HuntError("OCI 限流（HTTP 429），暂停本次请求")
 
 
 def require_live_writer() -> None:
@@ -776,7 +456,7 @@ def idle_marker(shape: str) -> str:
     return f"<!-- oci-a1-hunter:idle-{LABELS[shape]} -->"
 
 
-def read_holds() -> dict[str, LaunchRecord]:
+def read_holds(client: OciClient) -> dict[str, LaunchRecord]:
     """Read only records authored by the repository's Actions bot."""
     if not os.environ.get("GITHUB_ACTIONS"):
         return {}
@@ -784,6 +464,13 @@ def read_holds() -> dict[str, LaunchRecord]:
     status, issues = github_api("GET", f"{path}?creator=github-actions%5Bbot%5D&state=open&per_page=100")
     if status != 200 or not isinstance(issues, list) or len(issues) >= 100:
         raise HuntError("无法确认是否有待核实的创建请求，暂停创建")
+    current = resize.read_record(issues)
+    previous = client.resize_record
+    if previous and not current:
+        status, item = github_api("GET", f"{path}/{previous.number}")
+        if status != 200 or not isinstance(item, dict) or item.get("state") != "closed":
+            raise HuntError("无法确认原 A1 扩容记录已关闭，暂停写入")
+    client.resize_record = current
     records = {}
     for issue in issues:
         if not bot_issue(issue):
@@ -801,7 +488,7 @@ def read_holds() -> dict[str, LaunchRecord]:
 
 
 def refresh_holds(client: OciClient) -> None:
-    records = read_holds()
+    records = read_holds(client)
     client.idle_issues = {s: r.number for s, r in records.items() if not r.active}
     holds = {s: r for s, r in records.items() if r.active}
     # A missing list item alone is not sufficient evidence of a manual resolution.
@@ -875,34 +562,6 @@ def persist_holds(client: OciClient) -> bool:
             write_summary(f"⚠️ 无法更新 {LABELS[shape]} 待核实提醒，请检查 OCI 实例和 Issues 权限。")
             saved = False
     return saved
-
-
-def inventory(client: OciClient, cfg: Config) -> list[dict]:
-    items = client.list_all(IAAS_HOST, "/20160918/instances", {"compartmentId": cfg.compartment_ocid})
-    if any(not i.get("shape") or not i.get("displayName") or not isinstance(i.get("id"), str)
-           for i in active_instances(items)):
-        raise HuntError("目标区间实例列表不完整，暂停创建")
-    return items
-
-
-def classify(matches: list[dict], shape: str) -> str:
-    if not matches:
-        return "missing"
-    inst = matches[0]
-    if (len(matches) != 1 or inst.get("shape") != shape
-            or inst.get("displayName") != TARGETS[shape]
-            or not isinstance(inst.get("id"), str) or not inst["id"].strip()):
-        return "conflict"
-    state = inst.get("lifecycleState")
-    if state in ("PROVISIONING", "STARTING", "MOVING", "TERMINATING"):
-        return "pending"
-    if state != "RUNNING":
-        return "conflict"
-    if shape == SHAPE:
-        size = inst.get("shapeConfig")
-        if not isinstance(size, dict) or (size.get("ocpus"), size.get("memoryInGBs")) not in A1_TIERS:
-            return "conflict"
-    return "ready"
 
 
 def reconcile(client: OciClient, matches: list[dict], shape: str) -> str:
@@ -1007,11 +666,50 @@ def finish(status: str, lines: list[str]) -> int:
     return 2 if status == "dry_run_incomplete" else 0
 
 
+def run_resize(client: OciClient, cfg: Config, instances: list[dict], amd_id: str, lines: list[str]) -> int:
+    """Called only once AMD is ready and launch records and notifications are settled."""
+    a1 = existing_a1(instances)
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    path = f"/repos/{repo}/issues"
+    journal = resize.Journal(github_api, path, client.resize_record)
+    try:
+        if client.holds or client.pending:
+            status, note = "resize_review", "仍有创建请求待核实"
+        elif (len(a1) != 1 or a1[0].get("shape") != SHAPE or a1[0].get("displayName") != DISPLAY_NAME
+              or not a1[0]["id"].strip() or a1[0]["id"] == amd_id or "/" not in repo
+              or not find_notice(path, a1[0]["id"])):
+            status, note = "resize_review", "无法确认唯一的原 A1 及其就绪通知"
+        else:
+            status, note = resize.step(
+                client, cfg, a1[0]["id"], amd_id, journal=journal, guard=require_live_writer,
+                dry_run=DRY_RUN, precheck=CAPACITY_PRECHECK,
+            )
+        lines.append(f"A1：{note}")
+        if DRY_RUN:
+            result = "dry_run_ok" if status == "resize_plan" else "dry_run_incomplete"
+            return finish(result, lines + ["未创建或修改实例"])
+        if status == "resized":
+            require_live_writer()
+            if not disable_workflow():
+                return finish("retry", lines + ["停用未确认，将重试"])
+            lines.append("AMD 与原 A1 均已就绪，已停用工作流")
+        return finish(status, lines)
+    except HuntError as exc:
+        status = "rate_limited" if client.retry_after else "retry"
+        return finish("dry_run_incomplete" if DRY_RUN else status, lines + [f"A1 扩容：{exc}"])
+    finally:
+        client.resize_record = journal.record
+
+
 def run(client: OciClient, cfg: Config) -> int:
     if not HUNT_A1 and not HUNT_AMD:
         raise HuntError("HUNT_A1 与 HUNT_AMD 不能同时关闭")
+    mode = resize.mode()
+    resizing = mode != "off"
+    if resizing and (HUNT_A1 or not HUNT_AMD):
+        raise HuntError("扩容模式必须关闭 A1 新建并启用 AMD")
     client.retry_after = 0
-    lines = [] if HUNT_A1 else ["A1 已暂停主动检测"]
+    lines = [] if HUNT_A1 else [f"A1 新建已暂停，扩容模式 {mode}"]
     try:
         instances = inventory(client, cfg)
         refresh_holds(client)
@@ -1019,6 +717,11 @@ def run(client: OciClient, cfg: Config) -> int:
         status = "rate_limited" if client.retry_after else "retry"
         return finish("dry_run_incomplete" if DRY_RUN else status, [str(exc)])
 
+    if client.resize_record and client.resize_record.state != "idle":
+        amd = existing_amd(instances)
+        if not resizing or classify(amd, AMD_SHAPE) != "ready":
+            return finish("dry_run_incomplete" if DRY_RUN else "resize_review",
+                          lines + ["A1 扩容正在核实，当前模式或 AMD 状态不允许继续操作"])
     found = {}
     if HUNT_A1:
         found[SHAPE] = existing_a1(instances)
@@ -1038,7 +741,7 @@ def run(client: OciClient, cfg: Config) -> int:
             states = dict.fromkeys(found, "conflict")
     complete = states.get(AMD_SHAPE) == "ready" and states.get(SHAPE) == "ready"
     notices_ok = True
-    if not HUNT_A1 and states.get(AMD_SHAPE) == "ready":
+    if not HUNT_A1 and not resizing and states.get(AMD_SHAPE) == "ready":
         # One passive check at completion. Never issue A1-specific API calls.
         a1 = existing_a1(instances)
         complete = (SHAPE not in client.holds and classify(a1, SHAPE) == "ready"
@@ -1107,11 +810,19 @@ def run(client: OciClient, cfg: Config) -> int:
             lines.append(f"{LABELS[shape]} 实例冲突、停机或信息不全，请人工核实，禁止重复创建")
         else:
             lines.append(f"{LABELS[shape]}：{state}")
+    if mode == "invalid":
+        lines.append("A1_RESIZE_MODE 必须为 off、plan 或 apply，已阻止扩容")
+        if DRY_RUN:
+            return finish("dry_run_incomplete", lines)
+        if states.get(AMD_SHAPE) == "ready" and notices_ok:
+            return finish("resize_review", lines)
+    if resizing and states.get(AMD_SHAPE) == "ready" and notices_ok:
+        return run_resize(client, cfg, instances, found[AMD_SHAPE][0]["id"], lines)
     if DRY_RUN:
         for shape in client.holds:
             lines.append(f"{LABELS[shape]} 仍有待核实提醒")
         incomplete = errors or "pending" in states.values() or bool(client.holds)
-        return finish("dry_run_incomplete" if incomplete else "dry_run_ok", lines + ["未创建实例"])
+        return finish("dry_run_incomplete" if incomplete else "dry_run_ok", lines + ["未创建或修改实例"])
     if complete and notices_ok:
         if disable_workflow():
             return finish("already_exists", lines + ["目标均为 RUNNING，已停用工作流"])

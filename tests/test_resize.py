@@ -1,0 +1,363 @@
+"""End-to-end AMD → A1 transitions using in-memory OCI and GitHub endpoints."""
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import hunt
+from hunter import resize
+from tests.fakes import FakeClient, make_cfg
+
+
+def original(cores=1, memory=6, state="RUNNING"):
+    return dict(id="ocid1.instance.original", shape=hunt.SHAPE, displayName=hunt.DISPLAY_NAME,
+                shapeConfig={"ocpus": cores, "memoryInGBs": memory}, lifecycleState=state,
+                availabilityDomain="original-ad", compartmentId=make_cfg().compartment_ocid)
+
+
+class Cloud(FakeClient):
+    def __init__(self, instance=None):
+        super().__init__(capacity="AVAILABLE", existing_amd=True)
+        self.extra = [instance or original()]
+        self.update = (200, {}, {})
+        self.etag = '"version-1"'
+        self.updates = []
+        self.reads = 0
+        self.reports = []
+        self.work = []
+        self.errors = []
+
+    def list_all(self, host, path, query=None):
+        if path.endswith("/workRequests"):
+            return self.work
+        if path.endswith("/errors"):
+            return self.errors
+        return super().list_all(host, path, query)
+
+    def request(self, method, host, path, **kwargs):
+        if path.endswith("/computeCapacityReports"):
+            self.reports.append(kwargs["body"])
+        if path == resize.instance_path(original()["id"]):
+            if method == "GET":
+                self.reads += 1
+                return 200, self.extra[0], {"ETag": self.etag}
+            if method == "PUT":
+                self.updates.append(kwargs)
+                if isinstance(self.update, Exception):
+                    raise self.update
+                return self.update
+        return super().request(method, host, path, **kwargs)
+
+
+class ResizeTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {
+            "GITHUB_ACTIONS": "true", "GITHUB_SHA": "head", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REPOSITORY": "owner/hunter", "GITHUB_RUN_ID": "123", "A1_RESIZE_MODE": "apply",
+        }, clear=True))
+        self.enterContext(patch.multiple(hunt, HUNT_A1=False, HUNT_AMD=True, DRY_RUN=False,
+                                         CAPACITY_PRECHECK=True))
+        self.client = Cloud()
+        self.issues = {2: self.issue(2, hunt.ready_marker(original()["id"]), "closed")}
+        self.ref = "head"
+        self.fail = ""
+        self.disabled = False
+        self.api = self.enterContext(patch.object(hunt, "github_api", side_effect=self.github))
+
+    @staticmethod
+    def issue(number, body, state="open"):
+        return dict(user={"login": "github-actions[bot]"}, number=number, body=body, state=state)
+
+    def github(self, method, path, payload=None):
+        if method == "GET":
+            if path.endswith("/git/ref/heads/main"):
+                return 200, {"object": {"sha": self.ref}}
+            if path.endswith("/hunt.yml"):
+                return 200, {"state": "active"}
+            if "/issues?" in path:
+                return 200, [v for v in self.issues.values() if "state=all" in path or v["state"] == "open"]
+            return 200, self.issues[int(path.split("/")[-1])]
+        if method == "PUT":
+            self.assertTrue(path.endswith("/hunt.yml/disable"))
+            if self.fail == "disable":
+                return 503, {}
+            self.disabled = True
+            return 204, {}
+        if self.fail and self.fail in str(payload):
+            return 503, {}
+        if method == "POST":
+            n = max(self.issues, default=2) + 1
+            self.issues[n] = dict(self.issue(n, payload["body"]), **payload)
+            return 201, self.issues[n]
+        self.assertEqual(method, "PATCH")
+        n = int(path.split("/")[-1])
+        self.assertNotEqual(n, 2, "Never change the original A1 notice")
+        self.issues[n].update(payload)
+        return 200, self.issues[n]
+
+    def check(self, expected, client=None):
+        code = hunt.run(client or self.client, make_cfg())
+        self.assertEqual(hunt.LAST_STATUS, expected)
+        self.assertEqual(code, 2 if expected == "dry_run_incomplete" else 0)
+        if expected != "resized":
+            self.assertFalse(self.disabled)
+
+    def test_missing_amd_uses_only_amd_and_pending_amd_never_touches_a1(self):
+        self.client.existing_amd = False
+        self.check("pending")
+        self.check("pending")
+        self.assertEqual([b["shape"] for b in self.client.launch_bodies], [hunt.AMD_SHAPE])
+        self.assertEqual(len(self.client.reports), 1)
+        self.assertEqual(self.client.reports[0]["shapeAvailabilities"], [{"instanceShape": hunt.AMD_SHAPE}])
+        self.assertEqual(self.client.reads, 0)
+        self.assertFalse(self.client.updates)
+        self.client.existing_amd = True
+        self.check("pending")
+        self.assertEqual(self.issues[3]["state"], "closed")
+        self.assertEqual(len(self.client.updates), 1)
+
+    def test_paused_or_duplicate_amd_blocks_a1(self):
+        amd = dict(id="other", displayName=hunt.AMD_DISPLAY_NAME, shape=hunt.AMD_SHAPE)
+        self.client.extra.append(dict(amd, lifecycleState="RUNNING"))
+        self.check("retry")
+        self.client.existing_amd = False
+        self.client.extra[1]["lifecycleState"] = "STOPPED"
+        self.check("retry")
+        self.assertEqual(self.client.reads, 0)
+
+    def test_conflicting_modes_fail_before_io(self):
+        with patch.object(hunt, "HUNT_A1", True), self.assertRaises(hunt.HuntError):
+            hunt.run(self.client, make_cfg())
+        self.api.assert_not_called()
+        self.assertEqual(self.client.inventory_reads, 0)
+
+    def test_invalid_mode_only_blocks_resize(self):
+        os.environ["A1_RESIZE_MODE"] = "yes"
+        self.client.existing_amd = False
+        self.check("pending")
+        self.assertEqual(len(self.client.launch_bodies), 1)
+        self.client.existing_amd = True
+        self.check("resize_review")
+        self.assertEqual(self.client.reads, 0)
+
+    def test_plan_and_dry_run_never_submit_or_close(self):
+        with patch.object(hunt, "DRY_RUN", True):
+            self.check("dry_run_ok")
+        self.assertTrue(all(c.args[0] == "GET" for c in self.api.call_args_list))
+        del os.environ["A1_RESIZE_MODE"]
+        self.check("resize_plan")
+        self.assertEqual(len(self.client.reports), 2)
+        self.assertFalse(self.client.updates)
+        self.assertEqual(len(self.issues), 2)  # original A1 and normal AMD notices
+
+    def test_positive_report_uses_original_domain_and_conditional_update_only(self):
+        self.check("pending")
+        self.assertEqual(self.client.launch_bodies, [])
+        self.assertEqual(self.client.reports[0]["availabilityDomain"], "original-ad")
+        expected = {"ocpus": 4, "memoryInGBs": 24}
+        self.assertEqual(self.client.reports[0]["shapeAvailabilities"], [
+            {"instanceShape": hunt.SHAPE, "instanceShapeConfig": expected}])
+        update, = self.client.updates
+        self.assertEqual(update["body"], {"shape": hunt.SHAPE, "shapeConfig": expected})
+        self.assertEqual(update["extra_headers"]["if-match"], self.client.etag)
+        self.assertNotIn(update["extra_headers"]["opc-retry-token"], str(self.issues))
+        self.assertNotIn(original()["id"], str(self.issues))
+        self.assertNotIn(resize.TARGET, hunt.A1_TIERS)
+        self.assertIn("AMD", self.issues[3]["title"])
+        self.assertNotIn("已停用", self.issues[3]["body"])
+        self.assertIn(":pending:", self.issues[4]["body"])
+
+    def test_identity_tier_state_and_etag_checks(self):
+        for records in ([], [original(), original()], [original(2, 12)], [original(state="STOPPED")],
+                        [dict(original(), id="amd")], [dict(original(), id="replaced")],
+                        [dict(original(), availabilityDomain="")]):
+            with self.subTest(records=records):
+                self.client.extra = records
+                self.check("resize_review")
+                self.assertFalse(self.client.updates)
+        self.client.extra = [original()]
+        self.client.etag = ""
+        self.check("resize_review")
+        self.assertFalse(self.client.updates)
+
+    def test_unresolved_launch_or_failed_notification_prevents_update(self):
+        self.issues[3] = self.issue(3, hunt.hold_marker(hunt.SHAPE))
+        self.check("resize_review")
+        self.issues[3]["state"] = "closed"
+        self.issues.pop(4)
+        self.fail = "AMD 已就绪"
+        self.check("retry")
+        self.assertFalse(self.client.updates)
+        self.assertEqual(self.client.reads, 0)
+
+    def test_failed_journal_stale_sha_and_root_query_failure_prevent_put(self):
+        self.fail = resize.MARKER
+        self.check("retry")
+        self.fail = ""
+        self.client.faults["root"] = True
+        self.check("retry")
+        self.client.faults.clear()
+        self.ref = "other"
+        self.check("retry")
+        self.assertFalse(self.client.updates)
+
+    def test_unavailable_malformed_or_forbidden_report_never_updates(self):
+        self.client.capacity = "OUT_OF_HOST_CAPACITY"
+        self.check("no_capacity")
+        for result in ((403, {}, {}), (200, {}, {}), (500, {}, {})):
+            self.client.responses["precheck"] = result
+            self.check("retry")
+        with patch.object(hunt, "CAPACITY_PRECHECK", False):
+            self.check("resize_review")
+        self.assertFalse(self.client.updates)
+        self.assertEqual(len(self.issues), 2)
+
+    def test_pending_survives_runner_restart_and_reboot(self):
+        self.client.update = TimeoutError("lost")
+        self.check("pending")
+        self.check("pending")
+        self.assertEqual(len(self.client.updates), 1)
+        fresh = Cloud()
+        self.check("pending", fresh)
+        fresh.extra = [original(4, 24, "STARTING")]
+        self.check("pending", fresh)
+        fresh.extra = [original(4, 24)]
+        self.check("resized", fresh)
+        self.assertFalse(fresh.updates)
+        self.assertTrue(self.disabled)
+        self.assertEqual(self.issues[4]["state"], "closed")
+        self.assertIn("4 OCPU / 24 GB", self.issues[5]["title"])
+
+    def test_uncertain_never_repeats_or_creates_even_if_amd_disappears(self):
+        self.client.update = (500, {"message": "private details"}, {})
+        self.check("pending")
+        fresh = Cloud()
+        fresh.existing_amd = False
+        self.check("resize_review", fresh)
+        self.assertFalse(fresh.launch_bodies)
+        with patch.dict(os.environ, {"A1_RESIZE_MODE": "off"}):
+            self.check("resize_review")
+        with patch.object(resize.time, "time", return_value=10**10):
+            self.check("resize_review", Cloud())
+        self.assertNotIn("private details", str(self.issues))
+
+    def test_explicit_capacity_rejection_requires_readback_and_cooldown(self):
+        self.client.update = (500, {"message": "Out of host capacity"}, {})
+        self.check("no_capacity")
+        self.assertEqual(self.client.reads, 2)
+        self.assertIn(":idle:", self.issues[4]["body"])
+        fresh = Cloud()
+        self.check("no_capacity", fresh)
+        self.assertFalse(fresh.updates)
+        with patch.object(resize.time, "time", return_value=10**10):
+            self.check("pending", fresh)
+        self.assertEqual(len(fresh.updates), 1)
+        self.assertEqual(len(self.issues), 3)
+
+    def test_async_capacity_failure_matches_work_request_without_exposing_id(self):
+        work_id = "ocid1.workrequest.unpublished"
+        self.client.update = (202, {}, {"Opc-Work-Request-Id": work_id})
+        self.check("pending")
+        self.assertNotIn(work_id, str(self.issues))
+        fresh = Cloud()
+        fresh.work = [{"id": "other", "status": "FAILED"}]
+        fresh.errors = [{"message": "Out of host capacity"}]
+        self.check("pending", fresh)
+        fresh.work = [{"id": work_id, "status": "FAILED"}]
+        self.check("no_capacity", fresh)
+        self.assertIn(":idle:", self.issues[4]["body"])
+        self.assertFalse(fresh.updates)
+
+    def test_throttle_respects_retry_after_and_delays_readback(self):
+        self.client.update = (429, {}, {"Retry-After": "300"})
+        self.check("rate_limited")
+        self.assertEqual(self.client.retry_after, 300)
+        self.assertEqual(self.client.reads, 1)
+        self.check("retry")
+        self.assertEqual(self.client.reads, 2)
+        self.assertEqual(len(self.client.updates), 1)
+
+    def test_completion_retries_only_notification_or_shutdown(self):
+        self.client.extra = [original(4, 24)]
+        self.fail = "resized-4x24"
+        self.check("retry")
+        self.fail = "disable"
+        self.check("retry")
+        self.fail = ""
+        self.check("resized")
+        self.assertTrue(self.disabled)
+        self.assertFalse(self.client.updates)
+        self.assertEqual(sum("resized-4x24" in i["body"] for i in self.issues.values()), 1)
+
+    def test_running_target_does_not_override_an_unfinished_work_request(self):
+        self.client.update = (202, {}, {"opc-work-request-id": "work"})
+        self.check("pending")
+        fresh = Cloud(original(4, 24))
+        for state, expected in (("IN_PROGRESS", "pending"), ("FAILED", "resize_review"),
+                                ("CANCELED", "resize_review"), ("SUCCEEDED", "resized")):
+            fresh.work = [{"id": "work", "status": state}]
+            self.check(expected, fresh)
+        self.assertFalse(fresh.updates)
+
+    def test_recheck_both_targets_before_update_and_completion(self):
+        for instance, expected in ((original(), "resize_review"), (original(4, 24), "pending")):
+            client = Cloud(instance)
+            original_list = client.list_all
+
+            def remove_amd(host, path, query=None):
+                if path.endswith("/instances") and client.inventory_reads >= 1:
+                    client.existing_amd = False
+                return original_list(host, path, query)
+
+            client.list_all = remove_amd
+            self.check(expected, client)
+            self.assertFalse(client.updates)
+
+    def test_one_retry_policy_for_loop_and_workflow(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            os.environ["GITHUB_OUTPUT"] = str(output)
+            for state in (*hunt.RETRY_STATES, "resize_plan", "resize_review", "resized", "hold_failed"):
+                hunt.set_output("status", state)
+                value = output.read_text().splitlines()[-1]
+                self.assertEqual(value, "continue_hunt=" + str(state in hunt.RETRY_STATES).lower())
+            with patch.object(hunt, "DRY_RUN", True):
+                hunt.set_output("status", "retry")
+            self.assertEqual(output.read_text().splitlines()[-1], "continue_hunt=false")
+
+    def test_etag_conflict_is_never_blindly_retried(self):
+        self.client.update = (412, {"code": "NoEtagMatch"}, {})
+        self.check("retry")
+        self.check("no_capacity")
+        self.assertEqual(len(self.client.updates), 1)
+        self.assertEqual(self.client.reads, 3)
+
+    def test_wrong_shape_in_capacity_report_is_not_positive(self):
+        self.client.responses["precheck"] = (200, {"shapeAvailabilities": [
+            {"instanceShape": hunt.AMD_SHAPE, "availabilityStatus": "AVAILABLE"}]}, {})
+        self.check("retry")
+        self.assertFalse(self.client.updates)
+
+    def test_untrusted_duplicate_and_damaged_resize_records(self):
+        record = self.issue(7, resize.MARKER + "a" * 64 + ":pending:1:- -->")
+        forged = dict(record, user={"login": "outsider"})
+        self.assertIsNone(resize.read_record([forged, dict(record, pull_request={})]))
+        with self.assertRaises(hunt.HuntError):
+            resize.read_record([record, self.issue(8, record["body"])])
+        with self.assertRaises(hunt.HuntError):
+            resize.read_record([self.issue(7, resize.MARKER + "broken")])
+
+    def test_missing_original_notice_blocks_resize(self):
+        self.issues[2]["body"] = hunt.ready_marker("changed-id")
+        self.check("resize_review")
+        self.assertEqual(self.client.reads, 0)
+        self.assertFalse(self.client.updates)
+
+    def test_amd_fails_to_close_launch_record(self):
+        self.issues[3] = self.issue(3, hunt.hold_marker(hunt.AMD_SHAPE))
+        self.fail = "closed"
+        self.check("retry")
+        self.assertEqual(self.client.reads, 0)
+        self.assertFalse(self.client.updates)

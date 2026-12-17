@@ -1,16 +1,20 @@
-# OCI 新加坡免费机自动抢机（oci-a1-hunter）
+# OCI 新加坡实例自动化（oci-a1-hunter）
 
-**当前只抢 1 台 AMD Micro。** 2026-12-16 21:23（UTC+8），[机器人通知 #2](https://github.com/fanshu-520/oci-a1-hunter/issues/2)
-确认 A1 当时已按 1 OCPU / 6 GB 运行。A1 主动检测已暂停。脚本不会补建、启停或扩容这台机器。
+**先抢一台 AMD Micro，再处理已有 A1 的原地扩容。** 两个阶段共用一个串行工作流。
+AMD 未确认运行前，脚本不查询 A1 容量、不更新 A1。没有任何阶段会新建第二台 A1。
 
-| 机型 | 实例名 | 规格 | 当前策略 |
+| 优先级 | 实例 | 目标 | 进入条件 |
 | --- | --- | --- | --- |
-| AMD（x86） | `kenny-amd-sg` | `VM.Standard.E2.1.Micro`，1/8 OCPU / 1 GB | 检查容量，最多创建 1 台 |
-| A1（ARM） | `kenny-a1-sg` | `VM.Standard.A1.Flex`，1 OCPU / 6 GB | 保留现有实例，跳过 A1 镜像、根区间和容量查询 |
+| 1 | `kenny-amd-sg` | `VM.Standard.E2.1.Micro`，1/8 OCPU / 1 GB | 没有同名或同规格实例，没有未决创建，费用检查通过 |
+| 2 | `kenny-a1-sg` | `VM.Standard.A1.Flex`，从 1 OCPU / 6 GB 升至 4 OCPU / 24 GB | AMD 已运行、通知成功、创建记录已处理，且 A1 与[原就绪通知 #2](https://github.com/fanshu-520/oci-a1-hunter/issues/2)匹配 |
 
-两台机器的目标配置均为新加坡主区域 `ap-singapore-1`、Canonical Ubuntu 24.04、50 GB 启动卷和公网 IP。
-[工作流](.github/workflows/hunt.yml) 明确设置 `HUNT_A1=false`、`HUNT_AMD=true`。
-脚本默认也只检查 AMD，未指定 `DRY_RUN` 时只读运行。正式创建仅允许在 GitHub Actions 的 `main` 分支执行。
+[工作流](.github/workflows/hunt.yml) 保持 `HUNT_A1=false`、`HUNT_AMD=true`。A1 的新建开关与扩容开关独立。
+扩容默认 `plan`，只读检查。只有 `A1_RESIZE_MODE=apply` 的正式轮可以提交原地更新。
+OCI 会重启运行中的实例。请先确认备份、可接受的停机时间、租户用量与计费规则。
+详见[扩容与异常恢复](docs/resize.md)。
+
+目标区域为 `ap-singapore-1`。两台机器使用 Canonical Ubuntu 24.04、50 GB 启动卷和公网 IP。
+原地扩容保留实例 ID，不新增卷。
 
 ## 查看进度
 
@@ -23,13 +27,13 @@
 ## 运行方式
 
 1. 打开 [Run workflow](https://github.com/fanshu-520/oci-a1-hunter/actions/workflows/hunt.yml)，选择 `main` 或已审查的可信分支。
-   默认勾选 `dry_run`，只检查一次。它单独排队，不创建实例、不写 Issue、不停用工作流、不派发正式轮。
+   默认勾选 `dry_run`，只检查一次。它单独排队，不创建或修改实例，不写 Issue，不停用工作流，不派发正式轮。
 2. 确认摘要为 `dry_run_ok`。如果已有正式轮运行，日常检查到此即可。
-   需要启动正式抢机时，选择 `main` 并取消勾选 `dry_run`。正式轮可以提交真实的 AMD 创建请求。其他分支只能运行 dry run。
-3. 正式轮串行执行，每轮约 50 分钟，通常每 2 分钟检查一次。未完成时由工作流续派到 `main`。
+   需要启动正式抢机时，选择 `main` 并取消勾选 `dry_run`。正式轮可提交真实的 AMD 创建请求，扩容行为由模式决定。其他分支只能运行 dry run。
+3. 正式轮串行执行，每轮约 50 分钟，通常每 2 分钟检查一次。需要重试时由工作流续派到 `main`。
    每小时第 3 分钟的定时触发作为备份，GitHub 可能推迟或跳过定时任务。
 
-## AMD 创建与收尾
+## 两个阶段如何衔接
 
 1. 读取专用区间的实例和机器人的未关闭记录。发现同名或同规格的未终止实例时停止下单。
    若要创建，先检查子网、存储和 x86 镜像，再向 OCI 查询 AMD 容量。
@@ -39,30 +43,35 @@
 3. 提交前核对当前 `main` 提交、工作流启用状态和最新实例列表。只有确认机器人已保存
    **待核实**记录才向 OCI 发送请求。明确拒绝后复用该 Issue 等待下次尝试。
    创建请求已受理、超时或响应不明时保留记录，下一轮先核实，防止重复创建。
-4. AMD 确认运行后，脚本用已读取的实例清单核对 A1 和原就绪通知，不额外请求 OCI 查询 A1。
-   两台实例必须各自唯一、规格正确、ID 不同且均为 `RUNNING`。
-   只有两台通知均确认且待核实提醒已处理，才会自动停用工作流。
-   A1 无法确认时，脚本只报告 AMD 就绪，保留每小时定时复查。
+4. AMD 唯一、名称与规格匹配、有有效 ID 且为 `RUNNING` 后，发送 AMD 就绪通知并关闭其创建记录。
+   有未决创建或通知未确认时不扩容。两个实例的 ID 必须不同。
+5. 核对原 A1、实际可用域、原规格及 4/24 容量。仅在 `apply` 下向原 ID 发起带 ETag 的条件更新。
+   每轮最多一次。更新期间只复查，不重复提交，不发送独立停机、启动或重建请求。
+6. 确认原 A1 已按 4/24 运行后，单独发送扩容成功通知。通知与记录处理完毕后才停用工作流。
+   在 `off` 模式下，沿用原先的双机就绪收尾规则。
 
 ## 如何读运行摘要
 
-每轮可能有多条检查记录。先看最后一条的总体状态，再看 AMD 的结果和错误原因。
+每轮可能有多条检查记录。先看最后一条的总体状态，再看 AMD 与 A1 的分项结果。
 GitHub 页面上的 `pending` 表示工作流在排队，以下表格里的 `pending` 是脚本对实例的判断。
 
 | 总体状态 | 含义与处理 |
 | --- | --- |
 | `dry_run_ok` | 本次检查通过，实际容量还需看每个规格的预检和创建结果。 |
 | `dry_run_incomplete` | 检查出错、实例冲突或仍待核实。先处理摘要中的具体原因。 |
-| `no_capacity` | AMD 暂无容量，自动重试。 |
+| `no_capacity` | 当前阶段暂无容量或处于扩容冷却期，自动复查。 |
 | `rate_limited` | OCI 返回 429，暂停本次尝试并退避。 |
-| `pending` | 创建已受理、响应不明或实例正在变更。保留机器人提醒，等待复查。 |
+| `pending` | 创建或扩容已受理、响应不明或实例正在变更。保留机器人提醒，等待复查。 |
 | `retry` | 可能涉及权限、配额、实例冲突、通知或停用失败。脚本继续复查，持续出现时排查具体原因。 |
 | `hold_failed` | 轮末仍无法保存待核实提醒，停止自派发。每小时定时仍可能运行，立即核对 OCI 和 Issues 权限。 |
+| `resize_plan` | AMD 已就绪，A1 扩容仅检查。保留每小时定时复查。 |
+| `resize_review` | 身份、工作请求、实例状态或配置需要核实。停止自派发，保留每小时复查。 |
+| `resized` | 已复查原 A1 为 4/24 且运行中，AMD 已就绪，通知已处理，工作流已停用。 |
 | `amd_ready` | AMD 已就绪并通知，A1 尚无法核实。停止自派发，保留定时复查和密钥。请核对 A1 与原通知。 |
 | `already_exists` | 两台目标均已确认 `RUNNING`，通知已处理，工作流已成功停用。按下方清单收尾。 |
 
 正式轮以 `no_capacity`、`rate_limited`、`pending` 或 `retry` 结束时自动续派。
-如果上轮是 `amd_ready`，没有连续抢机任务属于预期行为。无需重新派发或恢复 A1 检测。
+出现 `amd_ready`、`resize_plan` 或 `resize_review` 时不连续派发。保留密钥并根据摘要核对原因。
 
 ## 安全设计
 
@@ -76,14 +85,14 @@ GitHub 页面上的 `pending` 表示工作流在排队，以下表格里的 `pen
 
 ## 费用与保护
 
-- 本项目采用的 A1 免费额度为
-  每月 1,500 OCPU 小时 + 9,000 GB 小时（约合持续运行 2 OCPU/12 GB），
-  PAYG 账号的超额部分可能产生费用。
-  AMD 免费额度最多 2 台 E2.1.Micro，本项目只抢 1 台。[OCI 免费额度说明](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
-- 已加两层保护（2026-12-13 配置）：配额策略 `a1-hunter-quota`
-  把 compartment `a1-hunter` 的 A1 锁在 2 核/12 GB、块存储锁在 200 GB；
-  预算 `a1-hunter-budget` 每月 1 单位、实际/预测支出 1% 阈值邮件告警
-  （预算只是软提醒，不阻止消费）。
+- Oracle 的 PAYG 价格接口列出 A1 每月前 [3,000 OCPU 小时](https://apexapps.oracle.com/pls/apex/cetools/api/v1/products/?partNumber=B93297&currencyCode=USD)
+  和 [18,000 GB 小时](https://apexapps.oracle.com/pls/apex/cetools/api/v1/products/?partNumber=B93298&currencyCode=USD)
+  单价为零。[Always Free 文档](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
+  另列 1,500 / 9,000。请以本租户合同和实际账单为准。单台 4/24 运行 31 天会用掉 2,976 / 17,856，
+  同租户其他 A1 用量也要计算。AMD 仅允许一台 Micro。
+- 根据 2026-12-17 的运维记录，`a1-hunter-quota` 给原地变更预留了新旧规格叠加的
+  5 OCPU / 30 GB，块存储上限 200 GB。这不是可长期使用的免费额度。脚本不会修改配额。
+  `a1-hunter-budget` 每月 1 单位，实际或预测支出达 1% 时邮件提醒，无法阻止超支。
 - 创建前检查目标区间内的同名或同规格实例。脚本无法覆盖其他区间，
   仍需在控制台核对租户内的实例和当月已用额度。
 - 启动卷和普通块卷共用 200 GB。脚本合计目标区间与可用域中尚未终止的卷、区间外预留量
@@ -92,7 +101,7 @@ GitHub 页面上的 `pending` 表示工作流在排队，以下表格里的 `pen
 - 当前公开仓库使用 GitHub 托管的标准 runner。改为私有仓库前，先评估长循环的分钟数和费用。
   [GitHub Actions 使用条款](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features#actions)
 
-## 已配置的 OCI 资源（2026-12-13）
+## OCI 资源配置记录
 
 - Compartment `a1-hunter`；VCN `a1-vcn`（10.0.0.0/16）+ 公网子网
   （10.0.0.0/24）+ Internet 网关 + 默认路由。账号原有 VCN 未动。
@@ -108,13 +117,13 @@ Allow group a1-hunters to inspect compartments in tenancy
 Allow group a1-hunters to inspect instance-family in tenancy
 ```
 
-- 配额策略 `a1-hunter-quota`（根 compartment）：
+- 配额策略 `a1-hunter-quota`（根 compartment，按 2026-12-17 的项目记录，实际状态请在控制台核对）
 
 ```text
-set compute-core quota standard-a1-core-count to 2 in compartment a1-hunter
-set compute-core quota standard-a1-core-regional-count to 2 in compartment a1-hunter
-set compute-memory quota standard-a1-memory-count to 12 in compartment a1-hunter
-set compute-memory quota standard-a1-memory-regional-count to 12 in compartment a1-hunter
+set compute-core quota standard-a1-core-count to 5 in compartment a1-hunter
+set compute-core quota standard-a1-core-regional-count to 5 in compartment a1-hunter
+set compute-memory quota standard-a1-memory-count to 30 in compartment a1-hunter
+set compute-memory quota standard-a1-memory-regional-count to 30 in compartment a1-hunter
 set block-storage quota total-storage-gb to 200 in compartment a1-hunter
 ```
 
@@ -134,8 +143,15 @@ set block-storage quota total-storage-gb to 200 in compartment a1-hunter
 | `OCI_IMAGE_OCID` / `OCI_AMD_IMAGE_OCID` | 否 | 分别指定 A1 / AMD 镜像。暂停期间忽略 A1 设置。校验系统版本、架构和可用状态，留空时自动选择最新匹配镜像 |
 | `OCI_AVAILABILITY_DOMAIN` | 否 | 当前自动查询（新加坡只有一个可用域） |
 
-在 **Settings → Secrets and variables → Actions → Variables** 设置可选仓库变量
-`HUNT_RESERVED_STORAGE_GBS`，取值为 0–200 的整数，默认 0。其他区间的卷用量需要手动预留并随用量更新。
+在 **Settings → Secrets and variables → Actions → Variables** 中配置仓库变量。变更在新轮开始时读取。
+
+| `A1_RESIZE_MODE` | AMD 就绪后的行为 |
+| --- | --- |
+| `plan`（默认） | 只核实 A1 和容量。不会发送更新。 |
+| `apply` | 允许原地升至 4/24，OCI 可能重启实例。只在已确认费用及停机风险后使用。 |
+| `off` | 关闭扩容，按原流程确认两台运行后停用。未决扩容须先核实。 |
+
+`HUNT_RESERVED_STORAGE_GBS` 取值为 0–200 的整数，默认 0。其他区间的卷用量需要手动预留并随用量更新。
 例如，区间外已用 60 GB，设置为 `60` 后，目标区间现有卷与计划新增卷合计最多可用 140 GB。
 
 ## 日常运维
@@ -144,17 +160,16 @@ set block-storage quota total-storage-gb to 200 in compartment a1-hunter
   标记只记录状态和可用的实例 ID 哈希，跨轮核对时不会公开完整 ID 或重试令牌。
   实例就绪并通知成功后，脚本会自动关闭提醒。手动关闭前，先到 OCI 控制台确认请求已失败或实例已终止，
   没有在途创建且残留卷已计入用量。保持 Issues 启用，读取待核实提醒失败会暂停创建。
-- **链条中断** 时，先看正式轮最后的摘要、续派步骤和机器人 Issue。AMD 未就绪且超过约 70 分钟没有正式轮时，
+- **链条中断** 时，先看正式轮最后的摘要、续派步骤和机器人 Issue。上轮应续派且超过约 70 分钟没有正式轮时，
   排除未决创建和费用风险后，从 `main` 手动派发正式轮。确认新轮实际进入抢机步骤。
 - **进度汇报** 由 Muse 侧的任务负责，每小时检查、每天 18:00（UTC+8）汇报。
-  仓库工作流负责检查、创建实例和写入 Issue。
+  仓库工作流负责检查、创建 AMD、按模式扩容 A1 和写入 Issue。
 
-## 抢齐之后立刻做
+## 完成后的检查
 
 1. 在 OCI 控制台确认两台实例均为 `RUNNING`，私下记录公网 IP。
 2. 确认 SSH 入站来源已限制为 Kenny 的公网 IP `/32`，再用 `ssh ubuntu@<公网IP>` 登录验证。
-3. 保持现有 A1 的 1 OCPU / 6 GB。将来若考虑扩容至 2/12，先与 Kenny 确认。
-   改规格需停机，容量不足可能无法重新启动。
+3. 若已扩容，核对原实例 ID、4/24、应用与网络，再核实是否应将过渡配额收回到 4/24。
 4. 核实两台就绪通知和待核实提醒的关闭状态，确认工作流已停用且正式轮已经结束。
    随后删除 GitHub Secret `OCI_API_KEY` 和 OCI 专用用户 `a1-hunter-bot` 的 API 密钥。
 5. 检查 Always Free 用量与账单，确认无超额。
@@ -176,27 +191,31 @@ set block-storage quota total-storage-gb to 200 in compartment a1-hunter
 | 鉴权失败 / 401 | 密钥不匹配 | 检查 user OCID、fingerprint、私钥是否同一把 |
 | 容量预检返回 403 | 缺少容量报告权限 | dry run 会提示检查不完整，正式轮可能直接尝试创建。检查容量报告权限 |
 
-## 本地测试
+## 工程与验证
+
+Python 3.11+、系统 OpenSSL、Git 和 Make。运行时无第三方 Python 依赖。离线测试不需要云凭据。
 
 ```bash
-python3 -m unittest discover -b
+make test        # 单元测试、签名验签和跨轮恢复模拟
+make check       # 测试与 Git 差异检查
+make actionlint  # 工作流静态检查，需要本地安装 actionlint
 ```
 
-工作流在加载 OCI 凭据前也会运行这套离线测试，覆盖签名验签、容量与存储检查、
-A1 暂停、跨轮防重复、通知恢复和停用逻辑，不需要真实甲骨文账号。
-发布代码前，先在可信分支验证候选提交，再更新 `main`。详见 [修改与发布](AGENTS.md#修改与发布)。
+| 路径 | 职责 |
+| --- | --- |
+| [hunt.py](hunt.py) | 入口、阶段选择、创建保护、通知和工作流收尾 |
+| [hunter/oci.py](hunter/oci.py) | 请求签名、分页、容量、限流与实例核对 |
+| [hunter/github.py](hunter/github.py) | GitHub 请求与机器人通知查询 |
+| [hunter/resize.py](hunter/resize.py) | A1 条件更新、跨轮记录、工作请求与成功核实 |
+| [tests/](tests/) | 离线测试与模拟客户端 |
+
+工作流先运行离线测试，再加载 OCI 凭据。发布步骤见 [AGENTS.md](AGENTS.md#修改与发布)。
 
 ## TODO 待办
 
-- [ ] **新功能：自动扩容 A1 到 4 OCPU / 24 GB**（仅待办，尚未实现，不要直接动手，
-  实现前先与 Kenny 确认）。背景：账号为 Pay As You Go，A1 免费额度为每月前
-  3,000 OCPU 小时 + 18,000 GB 小时，即 4核24G 全天候免费（纯免费账号才降到
-  2核12G）。现有 A1 为 1核6G；2026-12-17 手动扩容一次，配额放行后因
-  Out of host capacity 失败。配额策略 `a1-hunter-quota` 已永久调到 5 OCPU / 30 GB
-  （改规格时旧+新叠加计算，4/24 上限会拦截 1/6→4/24；存储仍 200 GB）。
-  实现思路（待确认）：在现有抢机链条中每轮顺带尝试一次改规格，蹲到容量自动
-  升到 4/24 并通知；注意改规格需停机重启、失败时实例状态核实、防重复尝试、
-  以及扩容成功后的配额与文档更新。
+- [x] 实现 AMD 优先、现有 A1 从 1/6 原地更新到 4/24，隔离新建、扩容与通知记录。
+- [ ] 确认 AMD 实际就绪，核对 PAYG 用量、重启安排及 A1 扩容结果。以原实例 ID 和 4/24 运行状态为准。
+- [ ] 扩容后复核应用、账单、临时配额余量和密钥清理。
 
 ## 时间线
 
@@ -215,3 +234,5 @@ A1 暂停、跨轮防重复、通知恢复和停用逻辑，不需要真实甲�
   随后由 [`0a44aca`](https://github.com/fanshu-520/oci-a1-hunter/commit/0a44acaca53eff7cffb5e9a13763f8cf08d9b539)
   暂停 A1 检测，集中抢 AMD。
 - 2026-12-17，增加创建前记录、跨轮 ID 核对和 AMD 就绪后的双机确认。发布与恢复步骤见 [AGENTS.md](AGENTS.md)。
+- 2026-12-17，项目记录显示曾手动尝试扩容至 4/24，配额检查通过后因主机无容量失败。
+  新增 AMD 就绪后的可选扩容阶段，保留原 A1 和既有区间配额。

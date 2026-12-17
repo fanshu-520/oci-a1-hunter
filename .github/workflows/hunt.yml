@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Only check auth/capacity/subnet/image, do not create"
+        description: "只读检查，不创建、不扩容、不写入 Issue"
         required: true
         type: boolean
         default: true
@@ -43,7 +43,7 @@ jobs:
           persist-credentials: false
 
       - name: Run offline tests before loading OCI credentials
-        run: python3 -m unittest discover -b
+        run: make test
 
       # A scheduled run can already be queued when the previous run disables us.
       - name: Check that the workflow is still active
@@ -76,6 +76,8 @@ jobs:
           # A1 was provisioned at 1 OCPU / 6 GB. Only hunt one AMD Micro.
           HUNT_A1: "false"
           HUNT_AMD: "true"
+          # Only after AMD is RUNNING. plan never sends UpdateInstance.
+          A1_RESIZE_MODE: ${{ vars.A1_RESIZE_MODE || 'plan' }}
           HUNT_LOOP_MINUTES: "50"
           HUNT_RETRY_SECONDS: "120"
           HUNT_RESERVED_STORAGE_GBS: ${{ vars.HUNT_RESERVED_STORAGE_GBS }}
@@ -99,7 +101,7 @@ jobs:
       - name: Dispatch next round for unfinished targets
         if: >-
           (github.event_name == 'schedule' || !inputs.dry_run) &&
-          contains(fromJSON('["no_capacity","rate_limited","retry","pending"]'), steps.hunt.outputs.status)
+          steps.hunt.outputs.continue_hunt == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run hunt.yml --ref main -f dry_run=false
