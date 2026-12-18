@@ -74,23 +74,22 @@ class Journal:
         """A verified pending record must exist before UpdateInstance is sent."""
         key = digest(instance_id)
         now = int(time.time())
+        title = "A1 原地扩容记录"
         if state == "quota":
             title = "A1 扩容因配额或服务限制暂停"
             note = "请检查 OCI 配额与服务限制，核实原机和在途请求。解决后关闭本提醒即可恢复。"
         elif state == "rejected":
-            title = "A1 更新被拒绝，等待复查"
             note = "请保留记录，脚本将在退避后核对原 A1 规格与状态。"
         elif state == "pending":
-            title = "A1 原地扩容记录"
             note = ("请勿关闭。脚本会复查原实例。若长时间未完成，请核对 OCI 工作请求、"
                     "运行状态和实际规格。确认没有在途操作后再按 README 处理。")
         else:
-            title = "A1 原地扩容记录"
             note = reason + "已核实原实例仍按 1 OCPU / 6 GB 运行。"
         marker = f"{MARKER}{key}:{state}:{now}:{work} -->"
         payload = {"title": title, "body": f"{note}\n\n{marker}"}
         if self.record:
-            code, issue = self.api("PATCH", f"{self.path}/{self.record.number}", dict(payload, state="open"))
+            changes = payload if state == "quota" else {"body": payload["body"]}
+            code, issue = self.api("PATCH", f"{self.path}/{self.record.number}", changes)
             expected = 200
         else:
             code, issue = self.api("POST", self.path, payload)

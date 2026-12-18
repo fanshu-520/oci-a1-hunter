@@ -17,6 +17,7 @@ import re
 import tempfile
 import time
 import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
 
 from hunter import resize
@@ -45,6 +46,7 @@ LOOP_MINUTES = float(os.environ.get("HUNT_LOOP_MINUTES", "0") or 0)
 TARGET_GAP_SECONDS = 5
 AMD_READY = "<!-- oci-a1-hunter:ready-AMD -->"
 AMD_QUOTA = "<!-- oci-a1-hunter:quota-AMD -->"
+AMD_MISS = "<!-- oci-a1-hunter:no-capacity-AMD -->"
 RETRY_UNTIL = re.compile(r"<!-- oci-a1-hunter:retry-until:([0-9]{1,12}) -->")
 NOTICE_MARKERS = re.compile(r"<!-- oci-a1-hunter:(?:resized-4x24:)?[a-f0-9]{64} -->")
 LAST_STATUS = ""
@@ -283,12 +285,72 @@ def disable_workflow() -> bool:
     return True
 
 
-def retry_delay(retry_after: int, consecutive: int) -> int:
+def retry_delay(retry_after: int, consecutive: int, *, fast: bool = False) -> int:
     """Jitter the normal interval. Only the local exponential factor is capped."""
     base = max(1, RETRY_SECONDS)
+    if fast and not retry_after and not consecutive:
+        base = max(60, base // 2)
     jitter = random.randint(0, base // 2)
     backoff = min(600, base * 2 ** min(3, max(0, consecutive - 1)))
     return max(base + jitter, backoff, retry_after)
+
+
+@dataclass(frozen=True)
+class ResizeFollowup:
+    """Single-use proof of two definitive misses in this runner."""
+    amd_issue: int
+    a1_record: resize.Record
+
+    def verify(self, client: OciClient, amd_state: str) -> None:
+        if (DRY_RUN or HUNT_A1 or resize.mode() != "apply" or amd_state != "missing"
+                or client.holds or client.pending or client.resize_problem
+                or self.a1_record.state != "idle" or client.resize_record != self.a1_record
+                or client.idle_issues.get(AMD_SHAPE) != self.amd_issue):
+            raise HuntError("目标或记录已变化，跳过 A1 补试")
+        path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues"
+        body = open_bot_issue(github_api, path, self.amd_issue).get("body") or ""
+        if (AMD_MISS not in body or idle_marker(AMD_SHAPE) not in body
+                or hold_marker(AMD_SHAPE) in body or AMD_QUOTA in body):
+            raise HuntError("AMD 无容量记录已变化，取消 A1 补试")
+
+
+@dataclass
+class Cadence:
+    throttles: int = 0
+    amd_misses: int = 0
+    followup: ResizeFollowup | None = None
+
+    def next_wait(self, client: OciClient, status: str, remaining: float) -> int:
+        self.followup = None
+        self.throttles = self.throttles + 1 if client.retry_after else 0
+        if (self.throttles or status != "no_capacity" or HUNT_A1 or DRY_RUN
+                or client.holds or client.pending or client.resize_problem):
+            self.amd_misses = 0
+            return retry_delay(client.retry_after, self.throttles)
+
+        # The aggregate status can conceal a resize error. Accelerate only
+        # when the individual results confirm capacity was the blocker.
+        if client.resize_result == "no_capacity" and client.amd_result in (
+                "ready", "quota_paused", "waiting"):
+            return retry_delay(0, 0, fast=True)
+        if client.amd_result != "no_capacity" or client.resize_result not in (
+                "no_capacity", "resized", "resize_plan", ""):
+            self.amd_misses = 0
+            return retry_delay(0, 0)
+
+        self.amd_misses += 1
+        if self.amd_misses >= 2:
+            return retry_delay(0, 0, fast=True)
+
+        # Split the first normal AMD wait only if both writes were rejected.
+        # Do not hand off halfway through the wait to a fresh, AMD-first job.
+        number = client.idle_issues.get(AMD_SHAPE)
+        record = client.resize_record
+        if (client.resize_result == "no_capacity" and number and record and record.state == "idle"
+                and remaining >= RETRY_SECONDS * 1.5 + TARGET_GAP_SECONDS):
+            self.followup = ResizeFollowup(number, record)
+            return retry_delay(0, 0, fast=True)
+        return retry_delay(0, 0)
 
 
 def defer_next_runner(seconds: int) -> None:
@@ -325,15 +387,14 @@ def main() -> int:
         client = OciClient(cfg, key_path)
         deadline = time.monotonic() + LOOP_MINUTES * 60
         attempt = 0
-        consecutive = 0
+        cadence = Cadence()
         while True:
             attempt += 1
-            result = run(client, cfg)
+            result = run(client, cfg, followup=cadence.followup)
             remaining = deadline - time.monotonic()
             if DRY_RUN or LAST_STATUS not in RETRY_STATES:
                 return result
-            consecutive = consecutive + 1 if client.retry_after else 0
-            wait = retry_delay(client.retry_after, consecutive)
+            wait = cadence.next_wait(client, LAST_STATUS, remaining)
             if remaining < wait:
                 if not persist_holds(client):
                     set_output("status", "hold_failed")
@@ -346,7 +407,8 @@ def main() -> int:
                         defer_next_runner(wait)
                     time.sleep(min(wait, budget))
                 return result
-            print(f"第 {attempt} 次检查：{LAST_STATUS}，{wait} 秒后复查。", flush=True)
+            target = "复查 AMD 状态并补试 A1" if cadence.followup else "优先检查 AMD"
+            print(f"第 {attempt} 次检查：{LAST_STATUS}，{wait} 秒后{target}。", flush=True)
             time.sleep(wait)
     finally:
         try:
@@ -602,6 +664,8 @@ def write_record(client: OciClient, shape: str, *, active: bool, outcome: str = 
         title = f"{LABELS[shape]} 创建记录"
         reason = {"no_capacity": "OCI 返回主机容量不足。", "throttled": "OCI 限流（HTTP 429）。"}
         body = reason.get(outcome, "") + "上次请求未创建实例，后续尝试会更新本记录。\n\n" + idle_marker(shape)
+        if shape == AMD_SHAPE and outcome == "no_capacity":
+            body += "\n" + AMD_MISS
 
     path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues"
     payload = {"title": title, "body": body}
@@ -611,7 +675,9 @@ def write_record(client: OciClient, shape: str, *, active: bool, outcome: str = 
             saved = current.get("body") or ""
             if idle_marker(shape) not in saved or hold_marker(shape) in saved or AMD_QUOTA in saved:
                 raise HuntError("创建记录已变化，暂停本次提交")
-        status, issue = github_api("PATCH", f"{path}/{number}", dict(payload, state="open"))
+        # Updating a journal must never rename or reopen it on a routine miss.
+        changes = payload if outcome == "quota_paused" else {"body": body}
+        status, issue = github_api("PATCH", f"{path}/{number}", changes)
         expected = 200
     else:
         status, issue = github_api("POST", path, payload)
@@ -780,6 +846,7 @@ def run_resize(client: OciClient, cfg: Config, instances: list[dict], amd_id: st
                     client, cfg, original["id"], amd_id, journal=journal, guard=require_live_writer,
                     dry_run=DRY_RUN, precheck=CAPACITY_PRECHECK, already_notified=done,
                 )
+        client.resize_result = status
         lines.append(f"A1 扩容：{status}，{note}")
         if DRY_RUN:
             result = "dry_run_ok" if status in ("resize_plan", "resized") else "dry_run_incomplete"
@@ -804,7 +871,7 @@ def run_resize(client: OciClient, cfg: Config, instances: list[dict], amd_id: st
         client.resize_record = journal.record
 
 
-def run(client: OciClient, cfg: Config) -> int:
+def run(client: OciClient, cfg: Config, *, followup: ResizeFollowup | None = None) -> int:
     if not HUNT_A1 and not HUNT_AMD:
         raise HuntError("HUNT_A1 与 HUNT_AMD 不能同时关闭")
     mode = resize.mode()
@@ -814,6 +881,8 @@ def run(client: OciClient, cfg: Config) -> int:
     client.retry_after = 0
     client.retry_until = 0
     client.resize_problem = ""
+    client.amd_result = ""
+    client.resize_result = ""
     lines = [] if HUNT_A1 else [f"A1 新建已暂停，扩容模式 {mode}"]
     try:
         notices = refresh_holds(client)
@@ -891,6 +960,15 @@ def run(client: OciClient, cfg: Config) -> int:
                     client.holds.pop(shape, None)
                     client.idle_issues.pop(shape, None)
 
+    # Reconcile any new AMD before checking the one-shot followup. Never let
+    # an extra A1 check fall through to the AMD launch path.
+    if followup:
+        try:
+            followup.verify(client, states.get(AMD_SHAPE, ""))
+        except HuntError as exc:
+            return finish("dry_run_incomplete" if DRY_RUN else "retry", lines + [str(exc)])
+        states[AMD_SHAPE] = "waiting"
+
     missing = [shape for shape, state in states.items() if state == "missing"]
     errors = not notices_ok
     if missing:
@@ -914,6 +992,7 @@ def run(client: OciClient, cfg: Config) -> int:
                     if client.retry_after:
                         break
 
+    client.amd_result = states.get(AMD_SHAPE, "")
     for shape, state in states.items():
         if state == "conflict":
             errors = True
@@ -932,7 +1011,7 @@ def run(client: OciClient, cfg: Config) -> int:
             return run_resize(client, cfg, instances, found[AMD_SHAPE][0]["id"], notices, lines)
         if amd_state == "quota_paused":
             notices.add(AMD_QUOTA)
-        if amd_state in ("no_capacity", "quota_paused") or (DRY_RUN and amd_state == "checked"):
+        if amd_state in ("no_capacity", "quota_paused", "waiting") or (DRY_RUN and amd_state == "checked"):
             return run_resize(client, cfg, instances, None, notices, lines)
     if DRY_RUN:
         for shape in client.holds:

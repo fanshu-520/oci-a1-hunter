@@ -249,13 +249,29 @@ class ActionsAmdTest(unittest.TestCase):
             self.check(client, expected)
             self.assertEqual(len(client.launch_bodies), 1)
             self.assertIn(hunt.idle_marker(hunt.AMD_SHAPE), self.issues[12]["body"])
+            self.assertEqual(self.issues[12]["state"], "open")
             self.assertFalse(client.pending)
         self.assertEqual(client.retry_after, 300)
         self.assertEqual(sum(c.args[0] == "POST" for c in self.api.call_args_list), 1)
         for call in self.api.call_args_list:
             if call.args[0] == "PATCH":
                 self.assertEqual(call.args[1], "/repos/owner/hunter/issues/12")
-                self.assertEqual(call.args[2]["state"], "open")
+                self.assertEqual(set(call.args[2]), {"body"})
+
+    def test_closed_patch_response_blocks_launch_even_after_open_record_check(self):
+        def closed_on_save(method, path, payload):
+            status, issue = saved_issue(method, path, payload)
+            return status, dict(issue, state="closed")
+
+        self.issues[12] = dict(number=12, state="open", user={"login": "github-actions[bot]"},
+                               body=hunt.idle_marker(hunt.AMD_SHAPE))
+        self.writer = Mock(side_effect=closed_on_save)
+        client = FakeClient()
+        self.check(client, "retry")
+        self.writer.assert_called_once()
+        self.assertEqual(self.writer.call_args.args[0], "PATCH")
+        self.assertFalse(client.launch_bodies)
+        self.assertFalse(client.pending)
 
     def test_mismatched_instance_after_restart_blocks_completion(self):
         client = FakeClient(capacity="AVAILABLE")
