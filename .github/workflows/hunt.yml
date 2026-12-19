@@ -43,7 +43,7 @@ jobs:
           persist-credentials: false
 
       - name: Run offline tests before loading OCI credentials
-        run: make test
+        run: make check
 
       # A scheduled run can already be queued when the previous run disables us.
       - name: Check that the workflow is still active
@@ -99,9 +99,12 @@ jobs:
       # no-capacity run dispatches the next round itself. The hourly
       # schedule stays as a backup in case the chain ever breaks.
       - name: Dispatch next round for unfinished targets
+        id: handoff
         if: >-
-          (github.event_name == 'schedule' || !inputs.dry_run) &&
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) &&
           steps.hunt.outputs.continue_hunt == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run hunt.yml --ref main -f dry_run=false
+          GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: python3 -m hunter.dispatch

@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from hunter import resize
+from hunter.hourly import HourlyProfile
+from hunter.summary import Summary
 from hunter.github import bot_history, bot_issue, find_marker, github_api, open_bot_issue
 from hunter.oci import (
     A1_TIERS, AMD_DISPLAY_NAME, AMD_SHAPE, BOOT_VOLUME_GBS, DISPLAY_NAME, IAAS_HOST,
@@ -50,6 +52,11 @@ AMD_MISS = "<!-- oci-a1-hunter:no-capacity-AMD -->"
 RETRY_UNTIL = re.compile(r"<!-- oci-a1-hunter:retry-until:([0-9]{1,12}) -->")
 NOTICE_MARKERS = re.compile(r"<!-- oci-a1-hunter:(?:resized-4x24:)?[a-f0-9]{64} -->")
 LAST_STATUS = ""
+LAST_LINES: list[str] = []
+
+
+class RetiredWriter(Exception):
+    """A confirmed stale version or disabled workflow cannot resume writing."""
 
 
 def required_env(name: str) -> str:
@@ -340,6 +347,9 @@ class Cadence:
 
         self.amd_misses += 1
         if self.amd_misses >= 2:
+            if RETRY_SECONDS == 120 and getattr(client, "hourly", None) is not None:
+                low, high = client.hourly.window()
+                return low + random.randint(0, high - low)
             return retry_delay(0, 0, fast=True)
 
         # Split the first normal AMD wait only if both writes were rejected.
@@ -378,6 +388,7 @@ def main() -> int:
     )
     print(f"目标 compartment：{mask_ocid(cfg.compartment_ocid)}，dry_run={DRY_RUN}")
 
+    summary = Summary(legacy=HUNT_A1)
     key_fd, key_name = tempfile.mkstemp(prefix="oci-key-", suffix=".pem")
     key_path = Path(key_name)
     try:
@@ -385,16 +396,26 @@ def main() -> int:
         with os.fdopen(key_fd, "w", encoding="utf-8") as fh:
             fh.write(cfg.private_key_pem)
         client = OciClient(cfg, key_path)
+        client.summary = summary
+        if not DRY_RUN and not HUNT_A1 and HUNT_AMD:
+            client.hourly = HourlyProfile(os.getenv("GITHUB_REPOSITORY", ""))
         deadline = time.monotonic() + LOOP_MINUTES * 60
         attempt = 0
         cadence = Cadence()
         while True:
             attempt += 1
             result = run(client, cfg, followup=cadence.followup)
+            summary.cycle(LAST_STATUS, LAST_LINES)
             remaining = deadline - time.monotonic()
             if DRY_RUN or LAST_STATUS not in RETRY_STATES:
                 return result
             wait = cadence.next_wait(client, LAST_STATUS, remaining)
+            # An interrupted runner must not discard a long server deadline.
+            if client.retry_after > RETRY_SECONDS and not client.retry_until:
+                try:
+                    defer_next_runner(wait)
+                except RetiredWriter as exc:
+                    return finish("retired", [str(exc)])
             if remaining < wait:
                 if not persist_holds(client):
                     set_output("status", "hold_failed")
@@ -403,11 +424,11 @@ def main() -> int:
                 # Leave headroom under the 65-minute runner timeout.
                 if LOOP_MINUTES > 0:
                     budget = max(0, remaining) + 600
-                    if wait > budget and not client.retry_until:
-                        defer_next_runner(wait)
                     time.sleep(min(wait, budget))
                 return result
             target = "复查 AMD 状态并补试 A1" if cadence.followup else "优先检查 AMD"
+            if getattr(client, "hourly", None) and cadence.amd_misses >= 2:
+                print(client.hourly.describe())
             print(f"第 {attempt} 次检查：{LAST_STATUS}，{wait} 秒后{target}。", flush=True)
             time.sleep(wait)
     finally:
@@ -416,6 +437,7 @@ def main() -> int:
         except OSError:
             pass
         key_path.unlink(missing_ok=True)
+        write_summary(summary.render())
 
 
 def capacity_status(
@@ -539,13 +561,20 @@ def require_live_writer() -> None:
         raise HuntError("仅允许 GitHub Actions 正式轮执行此操作")
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     sha = os.environ.get("GITHUB_SHA")
-    if os.environ.get("GITHUB_REF") != "refs/heads/main" or not sha:
-        raise HuntError("仅允许 main 正式轮执行此操作")
+    if os.environ.get("GITHUB_REF") != "refs/heads/main":
+        raise RetiredWriter("非 main 正式轮，已退出")
+    if not sha:
+        raise HuntError("无法核实本轮提交")
     status, ref = github_api("GET", f"/repos/{repo}/git/ref/heads/main")
     if (status != 200 or not isinstance(ref, dict) or not isinstance(ref.get("object"), dict)
-            or ref["object"].get("sha") != sha):
+            or not isinstance(ref["object"].get("sha"), str) or not ref["object"]["sha"]):
         raise HuntError("无法确认本轮使用最新 main，已暂停写入")
+    if ref["object"]["sha"] != sha:
+        raise RetiredWriter("main 已更新，旧轮退出并释放并发组")
     status, workflow = github_api("GET", f"/repos/{repo}/actions/workflows/hunt.yml")
+    if (status == 200 and isinstance(workflow, dict)
+            and workflow.get("state") in ("disabled_manually", "disabled_inactivity", "disabled_fork", "deleted")):
+        raise RetiredWriter("工作流已停用，结束本轮")
     if status != 200 or not isinstance(workflow, dict) or workflow.get("state") != "active":
         raise HuntError("无法确认工作流仍处于启用状态，已暂停写入")
 
@@ -570,8 +599,9 @@ def read_holds(client: OciClient, notices: set[str]) -> dict[str, LaunchRecord]:
         markers = NOTICE_MARKERS.findall(body)
         notices.update(markers)
         # Older AMD notices only carry the instance digest and the public shape.
-        if markers and (AMD_READY in body or f"- 规格：`{AMD_SHAPE}`" in body):
+        if AMD_READY in body or f"- 规格：`{AMD_SHAPE}`" in body:
             notices.add(AMD_READY)
+            client.amd_notices.update(markers or ["invalid"])
         if issue.get("state") != "closed":
             pause = RETRY_UNTIL.search(body)
             if pause:
@@ -605,6 +635,9 @@ def read_holds(client: OciClient, notices: set[str]) -> dict[str, LaunchRecord]:
     records = {}
     for issue in issues:
         body = issue.get("body") or ""
+        if (getattr(client, "hourly", None)
+                and (hold_marker(AMD_SHAPE) in body or idle_marker(AMD_SHAPE) in body)):
+            client.hourly.load(body)
         for shape in TARGETS:
             if hold_marker(shape) in body:
                 if shape in records and records[shape].active:
@@ -668,6 +701,10 @@ def write_record(client: OciClient, shape: str, *, active: bool, outcome: str = 
             body += "\n" + AMD_MISS
 
     path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues"
+    if shape == AMD_SHAPE and getattr(client, "hourly", None):
+        if outcome in ("no_capacity", "throttled"):
+            client.hourly.record(outcome == "throttled")
+        body += client.hourly.marker()
     payload = {"title": title, "body": body}
     if number:
         if active and not record:
@@ -809,6 +846,8 @@ def attempt_target(client: OciClient, cfg: Config, shape: str, ad: str, subnet: 
 
 
 def finish(status: str, lines: list[str]) -> int:
+    global LAST_LINES
+    LAST_LINES = lines
     set_output("status", status)
     write_summary(f"## 本次检查 · {status}\n\n" + "\n".join(f"- {line}" for line in lines))
     print(f"本次检查：{status}。{'；'.join(lines)}", flush=True)
@@ -872,6 +911,14 @@ def run_resize(client: OciClient, cfg: Config, instances: list[dict], amd_id: st
 
 
 def run(client: OciClient, cfg: Config, *, followup: ResizeFollowup | None = None) -> int:
+    client.amd_notices = set()
+    try:
+        return _run(client, cfg, followup=followup)
+    except RetiredWriter as exc:
+        return finish("retired", [str(exc)])
+
+
+def _run(client: OciClient, cfg: Config, *, followup: ResizeFollowup | None) -> int:
     if not HUNT_A1 and not HUNT_AMD:
         raise HuntError("HUNT_A1 与 HUNT_AMD 不能同时关闭")
     mode = resize.mode()
@@ -915,9 +962,12 @@ def run(client: OciClient, cfg: Config, *, followup: ResizeFollowup | None = Non
             states[shape] = "pending"
     # A new runner has no in-memory IDs. A previously notified AMD disappearing
     # must not be mistaken for a tenancy which never obtained one.
-    if states.get(AMD_SHAPE) == "missing" and AMD_READY in notices:
-        return finish("dry_run_incomplete" if DRY_RUN else "resize_review",
-                      lines + ["AMD 曾就绪但当前清单缺失，请人工核对，禁止补建"])
+    if HUNT_AMD and AMD_READY in notices:
+        amd = found[AMD_SHAPE]
+        if (len(amd) != 1 or not isinstance(amd[0].get("id"), str)
+                or client.amd_notices != {ready_marker(amd[0]["id"])}):
+            return finish("dry_run_incomplete" if DRY_RUN else "resize_review",
+                          lines + ["AMD 历史通知与清单不一致，请人工核对，禁止补建或收尾"])
     if not DRY_RUN and states.get(AMD_SHAPE) == "missing" and AMD_QUOTA in notices:
         states[AMD_SHAPE] = "quota_paused"
     if HUNT_A1 and HUNT_AMD and found[SHAPE] and found[AMD_SHAPE]:

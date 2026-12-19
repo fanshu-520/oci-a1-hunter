@@ -158,9 +158,14 @@ def work_status(client: OciClient, cfg: Config, instance_id: str, work: str) -> 
         if item.get("status") == "FAILED":
             path = "/20160918/workRequests/" + quote(work_id, safe="") + "/errors"
             errors = client.list_all(IAAS_HOST, path)
-            if errors and all(is_capacity_error(500, error) for error in errors):
+            if any(is_quota_error(None, error) for error in errors):
+                return "QUOTA"
+            if errors and all(is_capacity_error(None, error) for error in errors):
                 return "NO_CAPACITY"
-        return item.get("status", "UNKNOWN")
+            return "FAILED"
+        # Only classify rejection causes from the errors of a failed operation.
+        status = item.get("status")
+        return status if status in ("SUCCEEDED", "CANCELED") else "UNKNOWN"
     return "UNKNOWN"
 
 
@@ -201,6 +206,11 @@ def step(client: OciClient, cfg: Config, instance_id: str, amd_id: str | None, *
             if client.retry_after:
                 raise
             return "resize_review", "无法核实扩容工作请求，请检查读取权限和 OCI 控制台"
+        if work == "QUOTA":
+            if write and size(original) == SOURCE:
+                guard()
+                journal.save(instance_id, "quota")
+            return "resize_review", "扩容工作请求因配额或服务限制失败，请核实原机和工作请求"
         if work == "NO_CAPACITY" and size(original) == SOURCE and write:
             guard()
             journal.save(instance_id, "idle", reason="工作请求因容量不足失败。")
@@ -263,13 +273,21 @@ def step(client: OciClient, cfg: Config, instance_id: str, amd_id: str | None, *
             extra_headers={"if-match": etag, "opc-retry-token": token},
         )
     except (HuntError, OSError, http.client.HTTPException):
-        journal.save(instance_id, "pending")
+        # Keep the original unconfirmed marker, including its timestamp.
         return "pending", "扩容响应丢失，保留记录并核实原实例"
     print(f"A1 直接扩容：{describe_error(code, data)}")
     work_id = header(headers, "opc-work-request-id")
     if 200 <= code < 300:
         journal.save(instance_id, "pending", digest(work_id) if work_id else "-")
         return "pending", "扩容请求已受理，等待原实例按 4/24 运行"
+    if work_id:
+        # An error carrying a work ID is not a definitive synchronous rejection.
+        try:
+            journal.save(instance_id, "pending", digest(work_id))
+        finally:
+            if code == 429:
+                throttled(client, headers)
+        return "pending", "扩容响应附带工作请求，等待核实，不自动重发"
     if is_quota_error(code, data):
         journal.save(instance_id, "quota")
         return "resize_review", "A1 扩容因配额或服务限制暂停，请核实对应提醒"
@@ -294,7 +312,8 @@ def step(client: OciClient, cfg: Config, instance_id: str, amd_id: str | None, *
             return "no_capacity", "扩容无容量，已复查原 A1 仍按 1/6 运行"
         journal.save(instance_id, "rejected")
         return "pending", "本次更新被拒绝，等待核实原实例规格和状态"
-    journal.save(instance_id, "pending", digest(work_id) if work_id else "-")
+    # An ambiguous response without a work ID cannot confirm the absence of
+    # work. Only a successful response above may record "-" for that case.
     if code == 409:
         return "pending", "扩容操作冲突，保留记录并复查原实例，不自动重发"
     return "pending", f"扩容结果待核实（{describe_error(code, data)}），不自动重发"

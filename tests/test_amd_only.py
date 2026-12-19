@@ -151,9 +151,9 @@ class ActionsAmdTest(unittest.TestCase):
                 os.environ.update(GITHUB_REF="refs/heads/" + ref, GITHUB_SHA=sha)
                 self.workflow = state
                 client = FakeClient(capacity="AVAILABLE")
-                self.check(client, "retry")
+                self.check(client, "retired")
                 self.assertEqual(client.launch_bodies, [])
-                self.check(FakeClient(existing=True, existing_amd=True), "retry")
+                self.check(FakeClient(existing=True, existing_amd=True), "retired")
                 self.disable.assert_not_called()
                 self.notify.assert_not_called()
                 self.assertFalse(self.issues)

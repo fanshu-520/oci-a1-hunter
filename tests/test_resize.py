@@ -212,7 +212,7 @@ class ResizeTest(unittest.TestCase):
         self.check("retry")
         self.client.faults.clear()
         self.ref = "other"
-        self.check("retry")
+        self.check("retired")
         self.assertFalse(self.client.updates)
 
     def test_plan_unavailable_malformed_or_forbidden_report_never_updates(self):
@@ -237,11 +237,49 @@ class ResizeTest(unittest.TestCase):
         fresh.extra = [original(4, 24, "STARTING")]
         self.check("pending", fresh)
         fresh.extra = [original(4, 24)]
+        self.check("resize_review", fresh)
+        self.assertIn(":unconfirmed", self.issues[4]["body"])
+        self.assertEqual(self.issues[4]["state"], "open")
+        self.assertNotIn(5, self.issues)
+        self.assertFalse(fresh.updates)
+
+    def test_confirmed_response_without_work_id_can_finish_after_reboot(self):
+        self.client.update = (202, {}, {})
+        self.check("pending")
+        fresh = Cloud(original(4, 24))
         self.check("resized", fresh)
         self.assertFalse(fresh.updates)
         self.assertTrue(self.disabled)
         self.assertEqual(self.issues[4]["state"], "closed")
         self.assertIn("4 OCPU / 24 GB", self.issues[5]["title"])
+
+    def test_uncertain_5xx_cannot_finalise_from_target_size_alone(self):
+        self.client.update = (503, {"message": "not out of host capacity"}, {})
+        self.check("pending")
+        self.assertIn(":unconfirmed", self.issues[4]["body"])
+        fresh = Cloud(original(4, 24))
+        self.check("resize_review", fresh)
+        self.assertFalse(fresh.updates)
+        self.assertNotIn(5, self.issues)
+
+    def test_uncertain_5xx_keeps_returned_work_id_until_verified(self):
+        self.client.update = (500, {"code": "OutOfHostCapacity"}, {"opc-work-request-id": "work"})
+        self.check("pending")
+        fresh = Cloud(original(4, 24))
+        fresh.work = [{"id": "work", "status": "IN_PROGRESS"}]
+        self.check("pending", fresh)
+        fresh.work[0]["status"] = "SUCCEEDED"
+        self.check("resized", fresh)
+        self.assertFalse(fresh.updates)
+
+    def test_429_with_work_id_still_waits_and_requires_verification(self):
+        self.client.update = (429, {}, {"opc-work-request-id": "work", "Retry-After": "390"})
+        self.check("rate_limited")
+        self.assertEqual(self.client.retry_after, 390)
+        self.assertIn(resize.digest("work"), self.issues[4]["body"])
+        fresh = Cloud()
+        self.check("pending", fresh)
+        self.assertFalse(fresh.updates)
 
     def test_uncertain_never_repeats_or_creates_even_if_amd_disappears(self):
         self.client.update = (500, {"message": "private details"}, {})
@@ -328,6 +366,30 @@ class ResizeTest(unittest.TestCase):
         fresh.work = [{"id": work_id, "status": "FAILED"}]
         self.check("no_capacity", fresh)
         self.assertIn(":idle:", self.issues[4]["body"])
+        self.assertFalse(fresh.updates)
+
+    def test_async_quota_overrides_capacity_and_pauses_new_runners(self):
+        self.client.update = (202, {}, {"opc-work-request-id": "work"})
+        self.check("pending")
+        fresh = Cloud()
+        fresh.work = [{"id": "work", "status": "FAILED"}]
+        fresh.errors = [{"code": "OutOfHostCapacity"},
+                        {"code": "QuotaExceeded", "message": "Out of capacity"}]
+        self.check("resize_review", fresh)
+        self.assertIn(":quota:", self.issues[4]["body"])
+        self.assertFalse(fresh.updates)
+        another = Cloud()
+        self.check("resize_review", another)
+        self.assertFalse(another.updates)
+
+    def test_async_unknown_error_prevents_release(self):
+        self.client.update = (202, {}, {"opc-work-request-id": "work"})
+        self.check("pending")
+        fresh = Cloud()
+        fresh.work = [{"id": "work", "status": "FAILED"}]
+        fresh.errors = [{"code": "OutOfHostCapacity"}, {"code": "Unknown"}]
+        self.check("resize_review", fresh)
+        self.assertIn(":pending:", self.issues[4]["body"])
         self.assertFalse(fresh.updates)
 
     def test_stale_idle_list_cannot_overwrite_newer_pending_record(self):

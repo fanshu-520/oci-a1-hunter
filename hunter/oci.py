@@ -154,7 +154,10 @@ class OciClient:
             except urllib.error.HTTPError as exc:
                 response = exc
             with response as resp:
-                return resp.status, parse_json(resp.read()), dict(resp.headers.items())
+                data = parse_json(resp.read())
+                if getattr(self, "summary", None) is not None:
+                    self.summary.observe(method, path, resp.status, data, shape=(body or {}).get("shape", ""))
+                return resp.status, data, dict(resp.headers.items())
         except (OSError, http.client.HTTPException) as exc:
             raise HuntError(f"连接 OCI API 失败：{exc.__class__.__name__}") from exc
 
@@ -184,25 +187,29 @@ def parse_json(raw: bytes) -> object:
     if not raw:
         return {}
     try:
-        return json.loads(raw.decode("utf-8", errors="replace"))
-    except json.JSONDecodeError:
-        return {"message": raw.decode("utf-8", errors="replace")[:500]}
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        # An intermediary's plain-text response cannot prove a rejected write.
+        return {}
 
 
 PUBLIC_ERROR_CODES = {
     "CannotParseRequest", "IncorrectState", "InternalError", "InvalidParameter",
     "LimitExceeded", "MissingParameter", "NotAuthenticated", "NotAuthorized",
     "NotAuthorizedOrNotFound", "NotFound", "QuotaExceeded", "ServiceUnavailable",
-    "TooManyRequests",
+    "TooManyRequests", "OutOfHostCapacity", "OutOfCapacity",
 }
 
 
 def describe_error(status: int, data: object) -> str:
     # OCI error messages can echo request fields. Do not publish raw responses.
     code = data.get("code") if isinstance(data, dict) else None
+    label = f"HTTP {status}"
     if isinstance(code, str) and code in PUBLIC_ERROR_CODES:
-        return f"HTTP {status} {code}"
-    return f"HTTP {status}"
+        label += f" {code}"
+    if is_capacity_error(status, data):
+        label += " | CAPACITY_EXHAUSTED"
+    return label
 
 
 def throttled(client: OciClient, headers: dict) -> None:
@@ -218,20 +225,32 @@ def throttled(client: OciClient, headers: dict) -> None:
     raise HuntError("OCI 限流（HTTP 429），暂停本次请求")
 
 
-def is_quota_error(status: int, data: object) -> bool:
-    return (status in (400, 403, 409, 412) and isinstance(data, dict)
+def is_quota_error(status: int | None, data: object) -> bool:
+    """None denotes an asynchronous work-request error without HTTP status."""
+    return (status in (None, 400, 403, 409, 412) and isinstance(data, dict)
             and data.get("code") in ("LimitExceeded", "QuotaExceeded"))
 
 
-def is_capacity_error(status: int, data: object) -> bool:
-    if status not in (400, 409, 500, 503) or not isinstance(data, dict):
+_CAPACITY_MESSAGE = re.compile(
+    r"out of (?:host )?capacity"
+    r"(?: for shape (?:VM\.Standard\.A1\.Flex|VM\.Standard\.E2\.1\.Micro)"
+    r"(?: in availability domain [a-z0-9:_-]+)?)?\.?",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def is_capacity_error(status: int | None, data: object) -> bool:
+    """Only explicit OCI capacity errors may release a pending request."""
+    if status not in (None, 400, 409, 500, 503) or not isinstance(data, dict):
         return False
-    if is_quota_error(status, data):
-        return False
-    if data.get("code") in ("OutOfHostCapacity", "OutOfCapacity"):
+    code = data.get("code")
+    if code in ("OutOfHostCapacity", "OutOfCapacity"):
         return True
-    text = str(data.get("message", "")).lower()
-    return "out of host capacity" in text or "out of capacity" in text
+    # Quota, authorization and unknown codes take precedence over the message.
+    if "code" in data and code not in ("InternalError", "InternalServerError", "ServiceUnavailable"):
+        return False
+    message = data.get("message")
+    return isinstance(message, str) and _CAPACITY_MESSAGE.fullmatch(message.strip()) is not None
 
 
 def capacity_report(
