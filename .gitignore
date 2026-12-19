@@ -1,4 +1,16 @@
 *.pem
 *.key
 .env
+.env.*
+*.ocid
+*.cred
+*.approved
+*.db
+*.db-*
+*.sqlite*
+telemetry.json
+telemetry.*.tmp
+writer.lock
+*.bundle
+*.log
 __pycache__/

@@ -1,7 +1,12 @@
 """Per-run diagnostics. Keep only counters, timestamps and allowlisted states."""
 
+import json
+import os
+import tempfile
 from dataclasses import dataclass
-from time import monotonic
+from datetime import datetime, timezone
+from pathlib import Path
+from time import monotonic, time
 
 from .oci import AMD_SHAPE, SHAPE, is_capacity_error
 
@@ -10,6 +15,27 @@ STATES = {
     "missing", "ready", "pending", "checked", "no_capacity", "waiting", "retry",
     "rate_limited", "resize_plan", "resize_review", "resized", "quota_paused", "conflict",
 }
+OVERALL = STATES | {"dry_run_ok", "dry_run_incomplete", "hold_failed", "retired",
+                    "amd_ready", "a1_ready", "already_exists"}
+
+
+def _utc(epoch):
+    if epoch is None:
+        return None
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _source(method, path, shape, legacy):
+    """Only fixed categories enter the journal. Paths may contain instance IDs."""
+    if method == "PUT" and path.startswith("/20160918/instances/"):
+        return "a1_resize", "A1"
+    if method == "POST" and path == "/20160918/instances":
+        if legacy and shape not in (SHAPE, AMD_SHAPE):
+            return "unknown_create", None
+        return ("a1_create", "A1") if shape == SHAPE else ("amd_create", "AMD")
+    if method == "POST" and path == "/20160918/computeCapacityReports":
+        return "capacity", None
+    return "query", None
 
 
 @dataclass
@@ -24,25 +50,49 @@ class Target:
 
 
 class Summary:
-    def __init__(self, *, legacy: bool = False):
+    def __init__(self, *, legacy: bool = False, state_dir: Path | None = None, readonly: bool = False):
         self.started = monotonic()
         self.legacy = legacy
         self.targets = {"AMD": Target(), "A1": Target()}
         self.cycles = self.retries = self.throttles = 0
         self.warnings: set[str] = set()
+        self.file = state_dir / "telemetry.json" if state_dir is not None else None
+        self.readonly = readonly
+        self.request_start = None
+        self.samples = []
+        self.times = {"since": time()}
+        if self.file is not None:
+            try:
+                saved = json.loads(self.file.read_bytes())
+                keys = {"since", "AMD", "A1", "AMD_attempt", "A1_attempt", "AMD_pending", "A1_pending"}
+                if (not isinstance(saved, dict) or not saved.keys() <= keys or "since" not in saved
+                        or any(type(t) not in (int, float) or not 0 <= t <= self.times["since"]
+                               for t in saved.values())):
+                    raise ValueError
+                self.times = saved
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, RecursionError):
+                self._warn("本机计时记录异常，仅重置统计，不更改抢机记录。")
 
-    def observe(self, method: str, path: str, status: int, data: object, *, shape: str = "") -> None:
+    def start_request(self):
+        if self.file is not None:
+            self.request_start = (time(), monotonic())
+
+    def observe(self, method: str, path: str, status: int | None, data: object, *, shape: str = "") -> None:
         """Record instance writes only. A capacity report is also a POST."""
+        source, name = _source(method, path, shape, self.legacy)
+        if self.file is not None:
+            start, tick = self.request_start or (time(), monotonic())
+            self.request_start = None
+            elapsed = max(0, round((monotonic() - tick) * 1000))
+            http = int(status) if isinstance(status, int) and 100 <= status <= 599 else None
+            self.samples.append((source, name, http, start, elapsed))
         if status == 429:
             self.throttles += 1
-        if method == "PUT" and path.startswith("/20160918/instances/"):
-            target = self.targets["A1"]
-        elif method == "POST" and path == "/20160918/instances":
-            if self.legacy and shape not in (SHAPE, AMD_SHAPE):
-                return  # Never attribute an unidentified legacy launch to AMD.
-            target = self.targets["A1" if shape == SHAPE else "AMD"]
-        else:
+        if name is None or status is None:
             return
+        target = self.targets[name]
         target.submissions += 1
         target.last_submission = monotonic()
         target.throttles += int(status == 429)
@@ -90,6 +140,62 @@ class Summary:
                     self._warn(f"{name} 在本轮待核实已达 10 分钟，请检查实例及工作请求。")
             elif value not in ("rate_limited", "retry"):
                 target.pending_since = None
+        if self.file is not None:
+            # All log and disk I/O happens after the OCI result has been reconciled.
+            try:
+                self._local_cycle(status, states)
+            except (OSError, ValueError, OverflowError):
+                self._warn("本机计时摘要未能写入，请核查日志及存储空间。")
+            finally:
+                self.samples.clear()
+
+    def _local_cycle(self, status, states):
+        now = time()
+        requests = {}
+        targets = {name: {"state": states.get(name, "skipped"), "writes": []} for name in self.targets}
+        for source, name, http, start, elapsed in self.samples:
+            counts = requests.setdefault(source, dict(count=0, http_429=0, no_response=0, elapsed_ms=0))
+            counts["count"] += 1
+            counts["http_429"] += int(http == 429)
+            counts["no_response"] += int(http is None)
+            counts["elapsed_ms"] += elapsed
+            if name is None:
+                continue
+            prior = self.times.get(name + "_attempt")
+            interval = None if prior is None or start < prior else round((start - prior) * 1000)
+            targets[name]["writes"].append(dict(attempt_utc=_utc(start), elapsed_ms=elapsed,
+                                                interval_ms=interval, http=http))
+            self.times[name + "_attempt"] = start
+            if http is not None:
+                self.times[name] = start
+
+        for name, row in targets.items():
+            pending = name + "_pending"
+            if row["state"] == "pending":
+                self.times.setdefault(pending, now)
+            elif row["state"] not in ("skipped", "retry", "rate_limited", "resize_review"):
+                self.times.pop(pending, None)
+            row.update(last_submit_utc=_utc(self.times.get(name)),
+                       last_attempt_utc=_utc(self.times.get(name + "_attempt")),
+                       idle_s=max(0, int(now - self.times.get(name, self.times["since"]))),
+                       pending_s=max(0, int(now - self.times.get(pending, now))))
+
+        result = dict(event="oci_cycle", mode="check" if self.readonly else "run", utc=_utc(now),
+                      cycle=self.cycles, status=status if status in OVERALL else "unknown",
+                      requests=requests, targets=targets)
+        print(json.dumps(result, separators=(",", ":")), flush=True)
+        if self.readonly:
+            return
+        tmp = tempfile.NamedTemporaryFile(dir=self.file.parent, prefix="telemetry.", suffix=".tmp",
+                                          mode="w", encoding="ascii", delete=False)
+        try:
+            with tmp:
+                json.dump(self.times, tmp, allow_nan=False)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp.name, self.file)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
 
     def render(self) -> str:
         now = monotonic()

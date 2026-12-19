@@ -23,7 +23,7 @@ from pathlib import Path
 from hunter import resize
 from hunter.hourly import HourlyProfile
 from hunter.summary import Summary
-from hunter.github import bot_history, bot_issue, find_marker, github_api, open_bot_issue
+from hunter.github import bot_history, bot_issue, find_marker, github_api as remote_api, open_bot_issue
 from hunter.oci import (
     A1_TIERS, AMD_DISPLAY_NAME, AMD_SHAPE, BOOT_VOLUME_GBS, DISPLAY_NAME, IAAS_HOST,
     IDENTITY_HOST, LABELS, MEMORY_GBS, OCPUS, REGION, RETRY_SECONDS, SHAPE, TARGETS,
@@ -53,6 +53,15 @@ RETRY_UNTIL = re.compile(r"<!-- oci-a1-hunter:retry-until:([0-9]{1,12}) -->")
 NOTICE_MARKERS = re.compile(r"<!-- oci-a1-hunter:(?:resized-4x24:)?[a-f0-9]{64} -->")
 LAST_STATUS = ""
 LAST_LINES: list[str] = []
+# Installed only by the separate systemd entry point, never by an environment
+# variable on a GitHub runner. Both transports use the same record semantics.
+LOCAL = None
+
+
+def github_api(method, path, body=None):
+    if LOCAL is not None:
+        return LOCAL.journal.api(method, path, body)
+    return remote_api(method, path, body)
 
 
 class RetiredWriter(Exception):
@@ -79,7 +88,7 @@ def normalize_private_key(raw: str) -> str:
     return key + "\n"
 
 
-def load_config() -> Config:
+def load_config(*, system_key: bool = False) -> Config:
     tenancy = required_env("OCI_TENANCY_OCID")
     user = required_env("OCI_USER_OCID")
     fingerprint = required_env("OCI_FINGERPRINT").lower()
@@ -104,7 +113,7 @@ def load_config() -> Config:
         tenancy_ocid=tenancy,
         user_ocid=user,
         fingerprint=fingerprint,
-        private_key_pem=normalize_private_key(required_env("OCI_PRIVATE_KEY_PEM")),
+        private_key_pem="" if system_key else normalize_private_key(required_env("OCI_PRIVATE_KEY_PEM")),
         compartment_ocid=compartment,
         subnet_ocid=os.environ.get("OCI_SUBNET_OCID", "").strip(),
         image_ocid=os.environ.get("OCI_IMAGE_OCID", "").strip(),
@@ -281,6 +290,9 @@ def notify_ready(shape: str, display_name: str, instance: dict, final: bool) -> 
 
 
 def disable_workflow() -> bool:
+    if LOCAL is not None:
+        require_live_writer()
+        return LOCAL.journal.complete()
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     if "/" not in repo:
         return False
@@ -326,6 +338,18 @@ class Cadence:
     throttles: int = 0
     amd_misses: int = 0
     followup: ResizeFollowup | None = None
+
+    def local_wait(self, client: OciClient, status: str, remaining: float) -> int:
+        """Resume a prior pause verbatim. Only a fresh 429 can increase its duration."""
+        if client.retry_until:
+            return client.retry_after
+        if client.retry_after:
+            wait = self.next_wait(client, status, remaining)
+            LOCAL.journal.set_cooldown(time.time() + wait, self.throttles)
+            return wait
+        if self.throttles and not LOCAL.journal.completed:
+            LOCAL.journal.set_cooldown(0, 0)
+        return self.next_wait(client, status, remaining) if status in RETRY_STATES else 0
 
     def next_wait(self, client: OciClient, status: str, remaining: float) -> int:
         self.followup = None
@@ -380,21 +404,36 @@ def defer_next_runner(seconds: int) -> None:
 
 def main() -> int:
     cfg = load_config()
+    fd, name = tempfile.mkstemp(prefix="oci-key-", suffix=".pem")
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(cfg.private_key_pem)
+        return run_round(cfg, path)
+    finally:
+        try:
+            path.write_bytes(b"\0" * max(1, path.stat().st_size))
+        except OSError:
+            pass
+        path.unlink(missing_ok=True)
+
+
+def run_round(cfg: Config, key_path: Path) -> int:
     print(
         f"区域 {REGION}"
         + (f"，A1 {SHAPE} {OCPUS} OCPU / {MEMORY_GBS} GB" if HUNT_A1 else f"，A1 新建已暂停，扩容模式 {resize.mode()}")
         + (f"，AMD {AMD_SHAPE} 1/8 OCPU / 1 GB" if HUNT_AMD else "")
         + f"，启动盘各 {BOOT_VOLUME_GBS} GB"
     )
-    print(f"目标 compartment：{mask_ocid(cfg.compartment_ocid)}，dry_run={DRY_RUN}")
+    if LOCAL is not None:
+        print(f"运行位置 VPS，dry_run={DRY_RUN}")
+    else:
+        print(f"目标 compartment：{mask_ocid(cfg.compartment_ocid)}，dry_run={DRY_RUN}")
 
-    summary = Summary(legacy=HUNT_A1)
-    key_fd, key_name = tempfile.mkstemp(prefix="oci-key-", suffix=".pem")
-    key_path = Path(key_name)
+    summary = (Summary(legacy=HUNT_A1) if LOCAL is None else
+               Summary(legacy=HUNT_A1, state_dir=LOCAL.database.parent, readonly=DRY_RUN))
     try:
-        os.fchmod(key_fd, 0o600)
-        with os.fdopen(key_fd, "w", encoding="utf-8") as fh:
-            fh.write(cfg.private_key_pem)
         client = OciClient(cfg, key_path)
         client.summary = summary
         if not DRY_RUN and not HUNT_A1 and HUNT_AMD:
@@ -402,16 +441,24 @@ def main() -> int:
         deadline = time.monotonic() + LOOP_MINUTES * 60
         attempt = 0
         cadence = Cadence()
+        if LOCAL is not None:
+            _, cadence.throttles = LOCAL.journal.cooldown()
         while True:
             attempt += 1
             result = run(client, cfg, followup=cadence.followup)
+            # Commit the VPS deadline before optional diagnostics or a boundary sleep.
+            if LOCAL is not None and not DRY_RUN:
+                wait = cadence.local_wait(client, LAST_STATUS, deadline - time.monotonic())
             summary.cycle(LAST_STATUS, LAST_LINES)
+            if LOCAL is not None and not DRY_RUN:
+                LOCAL.observe_resize(client.resize_record)
             remaining = deadline - time.monotonic()
             if DRY_RUN or LAST_STATUS not in RETRY_STATES:
                 return result
-            wait = cadence.next_wait(client, LAST_STATUS, remaining)
+            if LOCAL is None:
+                wait = cadence.next_wait(client, LAST_STATUS, remaining)
             # An interrupted runner must not discard a long server deadline.
-            if client.retry_after > RETRY_SECONDS and not client.retry_until:
+            if LOCAL is None and client.retry_after > RETRY_SECONDS and not client.retry_until:
                 try:
                     defer_next_runner(wait)
                 except RetiredWriter as exc:
@@ -432,11 +479,6 @@ def main() -> int:
             print(f"第 {attempt} 次检查：{LAST_STATUS}，{wait} 秒后{target}。", flush=True)
             time.sleep(wait)
     finally:
-        try:
-            key_path.write_bytes(b"\0" * max(1, key_path.stat().st_size))
-        except OSError:
-            pass
-        key_path.unlink(missing_ok=True)
         write_summary(summary.render())
 
 
@@ -465,7 +507,7 @@ def discover_image(
                 or data.get("lifecycleState") != "AVAILABLE"):
             raise HuntError("指定镜像的系统、版本或可用状态不符合目标")
         choose_image([data], arch)
-        print(f"使用指定镜像（{shape}）：{mask_ocid(override_ocid)}")
+        print(f"使用指定镜像（{shape}）")
         return override_ocid, "指定镜像"
     images = client.list_all(
         IAAS_HOST,
@@ -485,7 +527,7 @@ def discover_image(
         raise HuntError("镜像缺少标识")
     image_id = str(image["id"])
     image_name = str(image.get("displayName") or "自动选用镜像")
-    print(f"自动选用镜像（{shape}）：{mask_ocid(image_id)}")
+    print(f"自动选用镜像（{shape}）")
     return image_id, image_name
 
 
@@ -557,6 +599,11 @@ RETRY_STATES = {"no_capacity", "rate_limited", "pending", "retry"}
 
 def require_live_writer() -> None:
     """Queued runs or a superseded deployment must not launch or disable."""
+    if LOCAL is not None:
+        if DRY_RUN or os.getenv("GITHUB_ACTIONS") or HUNT_A1 or not HUNT_AMD:
+            raise HuntError("当前模式禁止 VPS 写入")
+        LOCAL.check_writer()
+        return
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise HuntError("仅允许 GitHub Actions 正式轮执行此操作")
     repo = os.environ.get("GITHUB_REPOSITORY", "")
@@ -590,7 +637,7 @@ def idle_marker(shape: str) -> str:
 
 def read_holds(client: OciClient, notices: set[str]) -> dict[str, LaunchRecord]:
     """One snapshot for both targets. Closed notices count, closed holds do not."""
-    if not os.environ.get("GITHUB_ACTIONS"):
+    if LOCAL is None and not os.environ.get("GITHUB_ACTIONS"):
         return {}
     path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues"
     issues = []
@@ -676,7 +723,7 @@ def refresh_holds(client: OciClient) -> set[str]:
 
 def write_record(client: OciClient, shape: str, *, active: bool, outcome: str = "") -> bool:
     """Reuse one bot issue per shape. Never publish request tokens or OCIDs."""
-    if not os.environ.get("GITHUB_ACTIONS"):
+    if LOCAL is None and not os.environ.get("GITHUB_ACTIONS"):
         return True
     record = client.holds.get(shape)
     number = record.number if record else client.idle_issues.get(shape)
@@ -820,10 +867,17 @@ def attempt_target(client: OciClient, cfg: Config, shape: str, ad: str, subnet: 
         client.pending.add(shape)
         outcome, data = launch_instance(client, cfg, ad, subnet, image, shape, TARGETS[shape], size)
         if outcome in {"no_capacity", "rejected", "throttled", "quota_paused"}:
-            if write_record(client, shape, active=False, outcome=outcome):
-                client.pending.discard(shape)
-            else:
-                write_summary(f"{LABELS[shape]} 请求已被拒绝，无法解除待核实提醒，请核对。")
+            try:
+                if write_record(client, shape, active=False, outcome=outcome):
+                    client.pending.discard(shape)
+                else:
+                    write_summary(f"{LABELS[shape]} 请求已被拒绝，无法解除待核实提醒，请核对。")
+            except HuntError:
+                if LOCAL is not None and outcome == "throttled":
+                    # Keep the pending record and the server's pause, even on a failed release.
+                    print("::warning::无法解除创建记录，保留待核实状态并执行限流退避。")
+                    throttled(client, data)
+                raise
             if outcome == "throttled":
                 throttled(client, data)
             if outcome == "rejected":
@@ -933,6 +987,10 @@ def _run(client: OciClient, cfg: Config, *, followup: ResizeFollowup | None) -> 
     lines = [] if HUNT_A1 else [f"A1 新建已暂停，扩容模式 {mode}"]
     try:
         notices = refresh_holds(client)
+        if LOCAL is not None:
+            until, _ = LOCAL.journal.cooldown()
+            if until > time.time():
+                client.retry_until = max(client.retry_until, until)
         if client.retry_until:
             client.retry_after = max(1, math.ceil(client.retry_until - time.time()))
             return finish("dry_run_incomplete" if DRY_RUN else "rate_limited",
@@ -980,7 +1038,7 @@ def _run(client: OciClient, cfg: Config, *, followup: ResizeFollowup | None) -> 
         a1 = existing_a1(instances)
         complete = (SHAPE not in client.holds and classify(a1, SHAPE) == "ready"
                     and a1[0]["id"] != found[AMD_SHAPE][0]["id"])
-        if complete and os.environ.get("GITHUB_ACTIONS"):
+        if complete and (LOCAL is not None or os.environ.get("GITHUB_ACTIONS")):
             complete = ready_marker(a1[0]["id"]) in notices
         if not complete:
             lines.append("AMD 已就绪，尚无法确认两台均已就绪，请核实 A1 及原就绪通知")

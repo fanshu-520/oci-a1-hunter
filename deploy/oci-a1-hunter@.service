@@ -1,0 +1,42 @@
+[Unit]
+Description=OCI Singapore AMD and A1 hunter (%i)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=oci-hunter
+StateDirectory=oci-a1-hunter
+StateDirectoryMode=0700
+WorkingDirectory=/opt/oci-a1-hunter
+LoadCredentialEncrypted=oci.pem:/etc/oci-a1-hunter/oci.cred
+LoadCredential=user.ocid:/etc/oci-a1-hunter/user.ocid
+Environment=HUNT_AMD=true HUNT_A1=false DRY_RUN=true
+Environment=HUNT_LOOP_MINUTES=50 HUNT_RETRY_SECONDS=120
+Environment=A1_RESIZE_MODE=apply HUNT_RESERVED_STORAGE_GBS=0
+ExecStart=/usr/bin/python3 -B -u /opt/oci-a1-hunter/vps.py %i
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=120s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+LimitCORE=0
+MemoryMax=192M
+TasksMax=16
+
+[Install]
+WantedBy=multi-user.target

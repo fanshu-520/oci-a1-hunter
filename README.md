@@ -1,8 +1,13 @@
 # OCI 新加坡实例自动化（oci-a1-hunter）
 
+**正式抢机由原新加坡 A1 上的 systemd 服务负责。** 进度、告警和恢复步骤见
+[VPS 运行手册](docs/vps.md)。GitHub 保留源码、测试和备用工作流。仓库变量
+`HUNTER_OWNER` 缺失或不精确等于 `github` 时，即便工作流被重新启用，也会跳过正式提交和续派。
+交接后的状态以 VPS 本地记录为准，历史 Issues 不再实时更新。禁止同时启用两个正式执行端。
+
 **正式轮先请求创建 AMD Micro，再按条件请求原地扩容 A1，两个操作都跳过容量报告。**
 AMD 确认无容量、因配额问题暂停或已就绪，且没有未决创建时，等 5 秒再处理 A1。
-先完成的任务单独通知，另一项继续运行。脚本不会新建第二台 A1。
+先完成的任务单独记录，另一项继续运行。脚本不会新建第二台 A1。
 
 | 优先级 | 实例 | 目标 | 进入条件 |
 | --- | --- | --- | --- |
@@ -10,7 +15,7 @@ AMD 确认无容量、因配额问题暂停或已就绪，且没有未决创建�
 | 2 | `kenny-a1-sg` | `VM.Standard.A1.Flex`，从 1 OCPU / 6 GB 升至 4 OCPU / 24 GB | AMD 无容量、配额暂停或已就绪并通知，且无未决创建。须匹配[原 A1 就绪通知 #2](https://github.com/fanshu-520/oci-a1-hunter/issues/2) |
 
 [工作流](.github/workflows/hunt.yml) 保持 `HUNT_A1=false`、`HUNT_AMD=true`。A1 的新建开关与扩容开关独立。
-本仓库已启用 `apply`。只有 `main` 正式轮可在检查通过后提交原地更新。
+VPS 模板使用 `apply`。VPS 需通过本机许可、独占锁和身份检查，备用工作流仅允许 `main` 正式轮提交。
 OCI 会重启运行中的实例。请先确认备份、可接受的停机时间、租户用量与计费规则。
 详见[扩容与异常恢复](docs/resize.md)。
 
@@ -18,6 +23,9 @@ OCI 会重启运行中的实例。请先确认备份、可接受的停机时间�
 原地扩容保留实例 ID，不新增卷。
 
 ## 查看进度
+
+VPS 使用 `sudo journalctl -u oci-a1-hunter@run.service -n 30 --no-pager` 查看最近一轮。
+下面有关 Actions、机器人 Issue 和续派的说明仅适用于正式回切 GitHub 后的运行方式。
 
 在 [Actions](https://github.com/fanshu-520/oci-a1-hunter/actions/workflows/hunt.yml)
 找到 `正式抢机 · main`，确认 `Check capacity and hunt enabled targets` 步骤正在执行。
@@ -27,6 +35,8 @@ OCI 会重启运行中的实例。请先确认备份、可接受的停机时间�
 AMD 就绪通知和 A1 扩容成功通知分别确认对应实例的 `RUNNING` 状态。公网 IP 请到 OCI 控制台查看。
 
 ## 运行方式
+
+以下为备用 GitHub 工作流。切换前必须先完成 [VPS 交接核对](docs/vps.md)，停用 VPS 后才可将 `HUNTER_OWNER` 调回 `github`。
 
 1. 打开 [Run workflow](https://github.com/fanshu-520/oci-a1-hunter/actions/workflows/hunt.yml)，选择 `main` 或已审查的可信分支。
    默认勾选 `dry_run`，对仍需处理的 AMD 和 A1 做一次只读检查，包括容量预检。

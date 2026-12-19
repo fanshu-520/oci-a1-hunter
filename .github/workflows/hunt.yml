@@ -51,7 +51,13 @@ jobs:
         if: github.event_name == 'schedule' || !inputs.dry_run
         env:
           GH_TOKEN: ${{ github.token }}
+          HUNTER_OWNER: ${{ vars.HUNTER_OWNER }}
         run: |
+          # Expressions compare strings case-insensitively. Require an exact opt-in.
+          if [ "${HUNTER_OWNER:-}" != 'github' ]; then
+            echo 'GitHub 正式抢机未获授权，跳过 OCI 请求和续派。' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           for delay in 0 5 20 60; do
             sleep "$delay"
             if state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/hunt.yml" --jq '.state'); then
@@ -102,6 +108,7 @@ jobs:
         id: handoff
         if: >-
           github.ref == 'refs/heads/main' &&
+          steps.workflow.outputs.active == 'true' &&
           (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) &&
           steps.hunt.outputs.continue_hunt == 'true'
         env:

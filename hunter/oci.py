@@ -148,6 +148,10 @@ class OciClient:
             headers=headers,
             method=method.upper(),
         )
+        summary = getattr(self, "summary", None)
+        status = data = None
+        if summary is not None:
+            summary.start_request()
         try:
             try:
                 response = self.opener.open(req, timeout=30)
@@ -155,11 +159,14 @@ class OciClient:
                 response = exc
             with response as resp:
                 data = parse_json(resp.read())
-                if getattr(self, "summary", None) is not None:
-                    self.summary.observe(method, path, resp.status, data, shape=(body or {}).get("shape", ""))
-                return resp.status, data, dict(resp.headers.items())
+                status = resp.status
+                return status, data, dict(resp.headers.items())
         except (OSError, http.client.HTTPException) as exc:
             raise HuntError(f"连接 OCI API 失败：{exc.__class__.__name__}") from exc
+        finally:
+            # A lost response is an attempt, never a confirmed submission.
+            if summary is not None:
+                summary.observe(method, path, status, data, shape=(body or {}).get("shape", ""))
 
     def list_all(
         self, host: str, path: str, query: dict | None = None
