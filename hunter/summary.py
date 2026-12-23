@@ -60,6 +60,8 @@ class Summary:
         self.readonly = readonly
         self.request_start = None
         self.samples = []
+        self._schedule = None
+        self.checked_until = self.retry_until = 0
         self.times = {"since": time()}
         if self.file is not None:
             try:
@@ -79,6 +81,14 @@ class Summary:
         if self.file is not None:
             self.request_start = (time(), monotonic())
 
+    def schedule(self, wait: int, floor: int, reason: str) -> None:
+        """Attach the planned delay to one cycle, independently of actual write intervals."""
+        self._schedule = None
+        if (type(wait) is int and 0 <= wait <= 10**9 and type(floor) is int and 0 <= floor <= 10**9
+                and type(reason) is str
+                and reason in {"adaptive", "pressure", "standard", "backoff", "resume", "review"}):
+            self._schedule = dict(wait_s=wait, floor_s=floor, reason=reason)
+
     def observe(self, method: str, path: str, status: int | None, data: object, *, shape: str = "") -> None:
         """Record instance writes only. A capacity report is also a POST."""
         source, name = _source(method, path, shape, self.legacy)
@@ -96,7 +106,7 @@ class Summary:
         target.submissions += 1
         target.last_submission = monotonic()
         target.throttles += int(status == 429)
-        target.capacity += int(is_capacity_error(status, data))
+        target.capacity += int(is_capacity_error(status, data, shape=SHAPE if name == "A1" else AMD_SHAPE))
 
     def _warn(self, message: str) -> None:
         if message not in self.warnings:
@@ -105,6 +115,7 @@ class Summary:
 
     def cycle(self, status: str, lines: list[str]) -> None:
         """Capture each target independently, even when AMD masks an A1 review."""
+        schedule, self._schedule = self._schedule, None
         self.cycles += 1
         self.retries += int(status == "retry")
         now = monotonic()
@@ -116,10 +127,11 @@ class Summary:
                 value = detail.partition("，")[0]
                 if "HTTP 429" in detail:
                     states[name] = "rate_limited"
-                elif value in STATES and states.get(name) != "rate_limited":
-                    states[name] = value
-                elif value not in STATES:
-                    states[name] = "retry"
+                elif value == "missing":
+                    # A failed launch can leave a trailing pre-launch inventory state.
+                    states.setdefault(name, value)
+                elif states.get(name) != "rate_limited":
+                    states[name] = value if value in STATES else "retry"
             for name in self.targets:
                 if line.startswith(f"{name} 实例冲突"):
                     states[name] = "conflict"
@@ -143,13 +155,14 @@ class Summary:
         if self.file is not None:
             # All log and disk I/O happens after the OCI result has been reconciled.
             try:
-                self._local_cycle(status, states)
+                self._local_cycle(status, states, schedule)
             except (OSError, ValueError, OverflowError):
                 self._warn("本机计时摘要未能写入，请核查日志及存储空间。")
             finally:
                 self.samples.clear()
+                self.checked_until = self.retry_until = 0
 
-    def _local_cycle(self, status, states):
+    def _local_cycle(self, status, states, schedule):
         now = time()
         requests = {}
         targets = {name: {"state": states.get(name, "skipped"), "writes": []} for name in self.targets}
@@ -183,6 +196,20 @@ class Summary:
         result = dict(event="oci_cycle", mode="check" if self.readonly else "run", utc=_utc(now),
                       cycle=self.cycles, status=status if status in OVERALL else "unknown",
                       requests=requests, targets=targets)
+        # Keep the original clock precision for comparison with SQLite REAL.
+        # The cycle ends after response parsing, so utc + wait_s is not the gate.
+        result["first_request_unix"] = self.samples[0][3] if self.samples else None
+        for key, value in (("checked_until_unix", self.checked_until), ("retry_until_unix", self.retry_until)):
+            if type(value) in (int, float) and 0 < value < 253_402_300_800:
+                result[key] = value
+        if schedule is not None:
+            result["schedule"] = schedule
+        # A new shared pause ends OCI traffic. A resumed pause has no samples.
+        # Extreme Retry-After values can exceed the optional schedule's limit.
+        if "retry_until_unix" in result and self.samples:
+            source, _, http = self.samples[-1][:3]
+            if http in (429, 503):
+                result["backoff"] = dict(source=source, http=http)
         print(json.dumps(result, separators=(",", ":")), flush=True)
         if self.readonly:
             return

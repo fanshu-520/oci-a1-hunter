@@ -46,8 +46,9 @@ class HourlyProfile:
                 return
             rows[h] = (n, hits)
         for hour, counts in rows.items():
-            if counts[0] > self.buckets.get(hour, (0, 0))[0]:
-                self.buckets[hour] = counts
+            # Records are overlapping snapshots. Never sum them or forget a known 429.
+            n, hits = self.buckets.get(hour, (0, 0))
+            self.buckets[hour] = (max(n, counts[0]), max(hits, counts[1]))
         self._prune()
 
     def record(self, limited: bool):

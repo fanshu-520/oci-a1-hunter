@@ -116,6 +116,36 @@ class VPS(unittest.TestCase):
         with closing(LocalJournal(self.db, readonly=True)) as journal:
             self.assertIn("unconfirmed", journal.api("GET", ISSUES + "/5")[1]["body"])
 
+    def test_idle_legacy_record_reused_for_new_target_on_same_instance(self):
+        key = hunt.resize.digest(self.host)
+        self.rows[2]["body"] = f"<!-- oci-a1-hunter:resize-4x24:{key}:idle:100:- -->"
+        LocalJournal.seed(self.db, self.rows)
+        cloud = Cloud()
+        self.assertFalse(self.mock_cycle(cloud))
+        update, = cloud.updates
+        self.assertEqual(update["body"]["shapeConfig"], {"ocpus": 2, "memoryInGBs": 12})
+        self.assertFalse(cloud.launch_bodies)
+        with closing(LocalJournal(self.db, readonly=True)) as journal:
+            body = journal.api("GET", ISSUES + "/5")[1]["body"]
+            self.assertIn(f"resize-2x12:{key}:pending:", body)
+            self.assertNotIn("4x24", body)
+        restarted = Cloud()
+        self.assertFalse(self.mock_cycle(restarted))
+        self.assertFalse(restarted.updates)
+
+    def test_unresolved_legacy_update_never_resubmits_or_confirms_new_target(self):
+        key = hunt.resize.digest(self.host)
+        old = f"<!-- oci-a1-hunter:resize-4x24:{key}:pending:100:unconfirmed -->"
+        self.rows[2]["body"] = old
+        LocalJournal.seed(self.db, self.rows)
+        for instance in (original(), original(2, 12), original(4, 24)):
+            cloud = Cloud(instance)
+            self.assertFalse(self.mock_cycle(cloud))
+            self.assertEqual(hunt.LAST_STATUS, "resize_review")
+            self.assertFalse(cloud.updates or cloud.launch_bodies)
+        with closing(LocalJournal(self.db, readonly=True)) as journal:
+            self.assertEqual(journal.api("GET", ISSUES + "/5")[1]["body"], old)
+
     def test_reboot_warns_even_when_amd_blocks_reconciliation(self):
         self.rows[2]["body"] = self.rows[2]["body"].replace(":idle:100:-", ":pending:100:unconfirmed")
         LocalJournal.seed(self.db, self.rows)
@@ -135,7 +165,7 @@ class VPS(unittest.TestCase):
     def test_reboot_at_target_does_not_imply_success_with_unknown_response(self):
         self.rows[2]["body"] = self.rows[2]["body"].replace(":idle:100:-", ":pending:100:unconfirmed")
         LocalJournal.seed(self.db, self.rows)
-        restarted = Cloud(original(4, 24))
+        restarted = Cloud(original(2, 12))
         self.assertFalse(self.mock_cycle(restarted))
         self.assertFalse(restarted.updates)
         self.assertEqual(hunt.LAST_STATUS, "resize_review")
@@ -146,11 +176,11 @@ class VPS(unittest.TestCase):
         work = hunt.resize.digest("matching-work")
         self.rows[2]["body"] = self.rows[2]["body"].replace(":idle:100:-", f":pending:100:{work}")
         LocalJournal.seed(self.db, self.rows)
-        restarted = Cloud(original(4, 24))
+        restarted = Cloud(original(2, 12))
         restarted.work = [{"id": "unrelated", "status": "SUCCEEDED"}]
         self.assertFalse(self.mock_cycle(restarted))
         self.assertFalse(restarted.updates)
-        verified = Cloud(original(4, 24))
+        verified = Cloud(original(2, 12))
         verified.work = [{"id": "matching-work", "status": "SUCCEEDED"}]
         self.assertTrue(self.mock_cycle(verified))
         self.assertFalse(verified.updates)
@@ -166,7 +196,7 @@ class VPS(unittest.TestCase):
 
     def test_only_finish_once_both_are_ready(self):
         LocalJournal.seed(self.db, self.rows)
-        self.assertTrue(self.mock_cycle(Cloud(original(4, 24))))
+        self.assertTrue(self.mock_cycle(Cloud(original(2, 12))))
         with closing(LocalJournal(self.db, readonly=True)) as journal:
             self.assertTrue(journal.completed)
             for number in (2, 4, 5):

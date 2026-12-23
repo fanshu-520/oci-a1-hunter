@@ -4,7 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import hunt
 from hunter import resize
@@ -37,6 +37,17 @@ class Cloud(FakeClient):
         return super().list_all(host, path, query)
 
     def request(self, method, host, path, **kwargs):
+        if method == "GET" and path == "/20160918/workRequests":
+            return self.responses.get("work_access", (200, self.work, {}))
+        if method == "GET" and path.startswith("/20160918/workRequests/"):
+            if "work_detail" in self.responses:
+                return self.responses["work_detail"]
+            matches = [w for w in self.work if w.get("id") == path.rsplit("/", 1)[1]]
+            if len(matches) != 1:
+                return 200, {}, {}
+            detail = dict(operationType="UPDATE_INSTANCE", compartmentId=make_cfg().compartment_ocid,
+                          resources=[dict(entityType="instance", identifier=original()["id"], actionType="UPDATED")])
+            return 200, detail | matches[0], {}
         if path.endswith("/computeCapacityReports"):
             self.reports.append(kwargs["body"])
         if path == resize.instance_path(original()["id"]):
@@ -152,13 +163,13 @@ class ResizeTest(unittest.TestCase):
         for report in self.client.reports:
             self.assertEqual(report["availabilityDomain"], "original-ad")
             self.assertEqual(report["shapeAvailabilities"], [
-                {"instanceShape": hunt.SHAPE, "instanceShapeConfig": {"ocpus": 4, "memoryInGBs": 24}}
+                {"instanceShape": hunt.SHAPE, "instanceShapeConfig": {"ocpus": 2, "memoryInGBs": 12}}
             ])
         self.assertFalse(self.client.updates)
         self.assertEqual(len(self.issues), 2)  # original A1 and normal AMD notices
 
     def test_apply_dry_run_at_target_does_not_notify_or_disable(self):
-        self.client.extra = [original(4, 24)]
+        self.client.extra = [original(2, 12)]
         with patch.object(hunt, "DRY_RUN", True):
             self.check("dry_run_ok")
         self.assertTrue(all(call.args[0] == "GET" for call in self.api.call_args_list))
@@ -170,19 +181,20 @@ class ResizeTest(unittest.TestCase):
         self.check("pending")
         self.assertFalse(self.client.launch_bodies)
         self.assertFalse(self.client.reports)
-        expected = {"ocpus": 4, "memoryInGBs": 24}
+        expected = {"ocpus": 2, "memoryInGBs": 12}
         update, = self.client.updates
         self.assertEqual(update["body"], {"shape": hunt.SHAPE, "shapeConfig": expected})
         self.assertEqual(update["extra_headers"]["if-match"], self.client.etag)
         self.assertNotIn(update["extra_headers"]["opc-retry-token"], str(self.issues))
         self.assertNotIn(original()["id"], str(self.issues))
-        self.assertNotIn(resize.TARGET, hunt.A1_TIERS)
+        self.assertEqual(hunt.A1_TIERS, [(2, 12), (1, 6)])
         self.assertIn("AMD", self.issues[3]["title"])
         self.assertNotIn("已停用", self.issues[3]["body"])
         self.assertIn(":pending:", self.issues[4]["body"])
 
     def test_identity_tier_state_and_etag_checks(self):
-        for records in ([], [original(), original()], [original(2, 12)], [original(state="STOPPED")],
+        for records in ([], [original(), original()], [original(2, 6)], [original(1, 12)],
+                        [original(4, 24)], [original(state="STOPPED")],
                         [dict(original(), id="amd")], [dict(original(), id="replaced")],
                         [dict(original(), availabilityDomain="")]):
             with self.subTest(records=records):
@@ -234,9 +246,9 @@ class ResizeTest(unittest.TestCase):
         self.assertEqual(len(self.client.updates), 1)
         fresh = Cloud()
         self.check("pending", fresh)
-        fresh.extra = [original(4, 24, "STARTING")]
+        fresh.extra = [original(2, 12, "STARTING")]
         self.check("pending", fresh)
-        fresh.extra = [original(4, 24)]
+        fresh.extra = [original(2, 12)]
         self.check("resize_review", fresh)
         self.assertIn(":unconfirmed", self.issues[4]["body"])
         self.assertEqual(self.issues[4]["state"], "open")
@@ -246,18 +258,32 @@ class ResizeTest(unittest.TestCase):
     def test_confirmed_response_without_work_id_can_finish_after_reboot(self):
         self.client.update = (202, {}, {})
         self.check("pending")
-        fresh = Cloud(original(4, 24))
+        fresh = Cloud(original(2, 12))
         self.check("resized", fresh)
         self.assertFalse(fresh.updates)
         self.assertTrue(self.disabled)
         self.assertEqual(self.issues[4]["state"], "closed")
-        self.assertIn("4 OCPU / 24 GB", self.issues[5]["title"])
+        self.assertIn("2 OCPU / 12 GB", self.issues[5]["title"])
+        self.assertIn("2 OCPU / 12 GB", self.issues[5]["body"])
+        self.assertIn("resized-2x12:", self.issues[5]["body"])
+
+    def test_old_success_marker_is_not_target_confirmation(self):
+        key = resize.digest(original()["id"])
+        self.issues[3] = self.issue(3, f"<!-- oci-a1-hunter:resized-4x24:{key} -->", "closed")
+        self.client.extra = [original(4, 24)]
+        self.check("resize_review")
+        self.assertFalse(self.client.updates or self.client.launch_bodies)
+        self.assertFalse(any("resized-2x12:" in issue["body"] for issue in self.issues.values()))
+        self.client.extra = [original(2, 12)]
+        self.check("resized")
+        self.assertTrue(any("resized-2x12:" in issue["body"] for issue in self.issues.values()))
+        self.assertFalse(self.client.updates or self.client.launch_bodies)
 
     def test_uncertain_5xx_cannot_finalise_from_target_size_alone(self):
         self.client.update = (503, {"message": "not out of host capacity"}, {})
         self.check("pending")
         self.assertIn(":unconfirmed", self.issues[4]["body"])
-        fresh = Cloud(original(4, 24))
+        fresh = Cloud(original(2, 12))
         self.check("resize_review", fresh)
         self.assertFalse(fresh.updates)
         self.assertNotIn(5, self.issues)
@@ -265,7 +291,7 @@ class ResizeTest(unittest.TestCase):
     def test_uncertain_5xx_keeps_returned_work_id_until_verified(self):
         self.client.update = (500, {"code": "OutOfHostCapacity"}, {"opc-work-request-id": "work"})
         self.check("pending")
-        fresh = Cloud(original(4, 24))
+        fresh = Cloud(original(2, 12))
         fresh.work = [{"id": "work", "status": "IN_PROGRESS"}]
         self.check("pending", fresh)
         fresh.work[0]["status"] = "SUCCEEDED"
@@ -364,6 +390,9 @@ class ResizeTest(unittest.TestCase):
         fresh.errors = [{"message": "Out of host capacity"}]
         self.check("pending", fresh)
         fresh.work = [{"id": work_id, "status": "FAILED"}]
+        self.check("resize_review", fresh)
+        self.assertIn(":pending:", self.issues[4]["body"])
+        fresh.errors[0]["code"] = "InternalError"
         self.check("no_capacity", fresh)
         self.assertIn(":idle:", self.issues[4]["body"])
         self.assertFalse(fresh.updates)
@@ -418,7 +447,7 @@ class ResizeTest(unittest.TestCase):
         self.fail_payload = resize.digest(work_id)
         self.check("retry")
         self.assertIn(":unconfirmed", self.issues[4]["body"])
-        fresh = Cloud(original(4, 24))
+        fresh = Cloud(original(2, 12))
         fresh.work = [{"id": work_id, "status": "IN_PROGRESS"}]
         self.check("resize_review", fresh)
         self.assertFalse(fresh.updates)
@@ -452,8 +481,8 @@ class ResizeTest(unittest.TestCase):
         self.assertEqual(self.client.reads, 3)
 
     def test_completion_retries_only_notification_or_shutdown(self):
-        self.client.extra = [original(4, 24)]
-        self.fail_payload = "resized-4x24"
+        self.client.extra = [original(2, 12)]
+        self.fail_payload = "resized-2x12"
         self.check("retry")
         self.fail_payload = "disable"
         self.check("retry")
@@ -461,12 +490,12 @@ class ResizeTest(unittest.TestCase):
         self.check("resized")
         self.assertTrue(self.disabled)
         self.assertFalse(self.client.updates)
-        self.assertEqual(sum("resized-4x24" in i["body"] for i in self.issues.values()), 1)
+        self.assertEqual(sum("resized-2x12" in i["body"] for i in self.issues.values()), 1)
 
     def test_running_target_does_not_override_an_unfinished_work_request(self):
         self.client.update = (202, {}, {"opc-work-request-id": "work"})
         self.check("pending")
-        fresh = Cloud(original(4, 24))
+        fresh = Cloud(original(2, 12))
         for state, expected in (("IN_PROGRESS", "pending"), ("FAILED", "resize_review"),
                                 ("CANCELED", "resize_review"), ("SUCCEEDED", "resized")):
             fresh.work = [{"id": "work", "status": state}]
@@ -474,7 +503,7 @@ class ResizeTest(unittest.TestCase):
         self.assertFalse(fresh.updates)
 
     def test_recheck_both_targets_before_update_and_completion(self):
-        for instance, expected in ((original(), "resize_review"), (original(4, 24), "pending")):
+        for instance, expected in ((original(), "resize_review"), (original(2, 12), "pending")):
             client = Cloud(instance)
             original_list = client.list_all
 
@@ -527,6 +556,11 @@ class ResizeTest(unittest.TestCase):
             resize.read_record([record, self.issue(8, record["body"])])
         with self.assertRaises(hunt.HuntError):
             resize.read_record([self.issue(7, resize.MARKER + "broken")])
+        old = record["body"].replace("resize-2x12:", "resize-4x24:")
+        with self.assertRaises(hunt.HuntError):
+            resize.read_record([record, self.issue(8, old)])
+        with self.assertRaises(hunt.HuntError):
+            resize.read_record([self.issue(7, record["body"] + old)])
 
     def test_missing_original_notice_blocks_resize(self):
         self.issues[2]["body"] = hunt.ready_marker("changed-id")
@@ -548,3 +582,173 @@ class ResizeTest(unittest.TestCase):
         self.assertEqual(self.issues[3]["state"], "open")
         self.assertFalse(self.client.updates)
         self.assertFalse(self.client.reports)
+
+
+class WorkByIdTest(unittest.TestCase):
+    """Reopen the pending record for each check. Listing is unavailable on the VPS."""
+
+    work_id = "private-work"
+    path = "/20160918/workRequests/private-work"
+
+    def setUp(self):
+        self.session = ResizeTest()
+        self.addCleanup(self.session.doCleanups)
+        self.session.setUp()
+        self.store = Mock(spec=resize.LocalJournal)
+        self.store.lookup_work_id.side_effect = lambda _: self.work_id if self.store.save_work_id.called else None
+        self.client = Cloud()
+        self.client.update = 200, original(), {"opc-work-request-id": self.work_id}
+
+    def record(self):
+        return resize.read_record([i for i in self.session.issues.values() if i["state"] == "open"])
+
+    def step(self, client):
+        client.retry_after = 0
+        journal = resize.Journal(self.session.github, "/repos/owner/hunter/issues", self.record(),
+                                 durable_rejection=True, local_store=self.store)
+        listing = client.list_all
+
+        def without_listing(host, path, query=None):
+            self.assertFalse(path.endswith("/workRequests"), "Do not fall back from an exact ID")
+            return listing(host, path, query)
+
+        with patch.object(client, "list_all", side_effect=without_listing):
+            return resize.step(client, make_cfg(), original()["id"], "amd", journal=journal,
+                               guard=lambda: None, dry_run=False, precheck=True, already_notified=False)[0]
+
+    def test_reused_private_id_cannot_reuse_a_previous_failed_result(self):
+        self.assertEqual(self.step(self.client), "pending")
+        failed = Cloud()
+        failed.work = [dict(id=self.work_id, status="FAILED")]
+        failed.errors = [{"code": "OutOfHostCapacity"}]
+        self.assertEqual(self.step(failed), "no_capacity")
+        self.assertEqual(self.step(self.client), "pending")
+        self.assertEqual(self.record().work, "unconfirmed")
+        for _ in range(2):
+            self.assertEqual(self.step(failed), "pending")
+        self.assertFalse(failed.updates)
+        self.assertEqual(len(self.client.updates), 2)
+        self.store.save_work_id.assert_called_once_with(self.work_id)
+
+    def test_verified_digest_precedes_private_save_and_exact_get_after_restart(self):
+        def saved(work_id):
+            self.assertEqual((self.record().state, self.record().work), ("pending", resize.digest(work_id)))
+
+        self.store.save_work_id.side_effect = saved
+        self.assertEqual(self.step(self.client), "pending")
+        self.store.save_work_id.assert_called_once_with(self.work_id)
+        self.assertNotIn(self.work_id, str(self.session.issues))
+        for operation in ("UpdateInstance", "Update Instance", "UPDATE_INSTANCE"):
+            fresh = Cloud(original(2, 12))
+            fresh.work = [dict(id=self.work_id, status="IN_PROGRESS", operationType=operation)]
+            with patch.object(fresh, "request", wraps=fresh.request) as request:
+                self.assertEqual(self.step(fresh), "pending")
+                request.assert_any_call("GET", hunt.IAAS_HOST, self.path)
+            self.assertFalse(fresh.updates)
+        fresh.work[0]["status"] = "SUCCEEDED"
+        self.assertEqual(self.step(fresh), "resized")
+        self.assertIsNone(self.record())
+        self.assertFalse(fresh.updates)
+
+    def test_wrong_owner_or_operation_cannot_release_or_complete(self):
+        self.assertEqual(self.step(self.client), "pending")
+        pending = self.record()
+        ref = dict(entityType="instance", identifier=original()["id"], actionType="UPDATED")
+        valid = dict(id=self.work_id, compartmentId=make_cfg().compartment_ocid,
+                     resources=[ref], operationType="UPDATE_INSTANCE")
+        for change in (dict(id="other"), dict(compartmentId="other"), dict(operationType=None),
+                       dict(operationType="UPDATE_INSTANCE_POOL"), dict(operationType=["UpdateInstance"]),
+                       dict(resources=[]), dict(resources=[ref, {}]), dict(resources=[ref, None]),
+                       dict(resources=[dict(ref, identifier="other")]), dict(resources=[ref, ref]),
+                       dict(resources=[dict(ref, entityType="volume")]),
+                       dict(resources=[ref, dict(ref, entityType="volume")]),
+                       dict(resources=[dict(ref, entityType=["instance"])]), dict(resources=[dict(ref, identifier=None)])):
+            for state, instance in (("FAILED", original()), ("SUCCEEDED", original(2, 12))):
+                with self.subTest(change=change, state=state):
+                    fresh = Cloud(instance)
+                    fresh.responses["work_detail"] = 200, valid | change | {"status": state}, {}
+                    fresh.errors = [{"code": "OutOfHostCapacity"}]
+                    self.assertEqual(self.step(fresh), "pending")
+                    self.assertEqual(self.record(), pending)
+                    self.assertFalse(fresh.updates)
+
+    def test_terminal_work_requires_original_instance_updated(self):
+        self.assertEqual(self.step(self.client), "pending")
+        pending = self.record()
+        ref = dict(entityType="Instance", identifier=original()["id"])
+        actions = (None, "", "CREATED", "RELATED", "DELETED", "IN_PROGRESS", "UNKNOWN", ["UPDATED"], 1)
+        for change in [{}] + [dict(actionType=a) for a in actions]:
+            for state, instance in (("FAILED", original()), ("SUCCEEDED", original(2, 12))):
+                with self.subTest(action=change, state=state):
+                    fresh = Cloud(instance)
+                    fresh.work = [dict(id=self.work_id, status=state, resources=[ref | change])]
+                    fresh.errors = [{"code": "OutOfHostCapacity", "message": "Out of host capacity."}]
+                    with patch.object(fresh, "list_all", side_effect=AssertionError("unverified resource")):
+                        self.assertEqual(self.step(fresh), "pending")
+                    self.assertEqual(self.record(), pending)
+                    self.assertFalse(fresh.updates)
+        fresh = Cloud(original(2, 12))
+        related = dict(entityType="volume", identifier="other", actionType="RELATED")
+        fresh.work = [dict(id=self.work_id, status="SUCCEEDED", operationType="UpdateInstance",
+                           resources=[related, dict(ref, actionType="UPDATED")])]
+        self.assertEqual(self.step(fresh), "resized")
+        self.assertFalse(fresh.updates)
+
+    def test_failed_work_only_releases_after_confirmed_capacity_errors(self):
+        self.client.update = 500, {"code": "OutOfHostCapacity"}, {"opc-work-request-id": self.work_id}
+        self.assertEqual(self.step(self.client), "pending")
+        fresh = Cloud()
+        fresh.work = [dict(id=self.work_id, status="FAILED", operationType="UpdateInstance")]
+        fresh.errors = [{"code": "OutOfHostCapacity"}, {"code": "Unknown"}]
+        self.assertEqual(self.step(fresh), "resize_review")
+        self.assertEqual(self.record().state, "pending")
+        fresh.errors.pop()
+        self.assertEqual(self.step(fresh), "no_capacity")
+        self.assertEqual(self.record().state, "idle")
+        self.assertFalse(fresh.updates)
+
+    def test_async_error_message_alone_cannot_release_exact_work(self):
+        self.assertEqual(self.step(self.client), "pending")
+        pending = self.record()
+        fresh = Cloud()
+        fresh.work = [dict(id=self.work_id, status="FAILED")]
+        message = {"message": "Out of host capacity for shape VM.Standard.A1.Flex."}
+        codes = (None, "", " ", "Unknown", 500, ["InternalError"])
+        for fields in [{}, dict(code="OutOfCapacity", message=[])] + [dict(code=c) for c in codes]:
+            with self.subTest(fields=fields):
+                fresh.errors = [{"code": "OutOfCapacity"}, message | fields]
+                self.assertEqual(self.step(fresh), "resize_review")
+                self.assertEqual(self.record(), pending)
+        fresh.errors = [dict(message, code=c) for c in (
+            "OutOfHostCapacity", "OutOfCapacity", "InternalError", "InternalServerError", "ServiceUnavailable")]
+        self.assertEqual(self.step(fresh), "no_capacity")
+        self.assertEqual(self.record().state, "idle")
+        self.assertFalse(fresh.updates)
+
+    def test_unreadable_or_throttled_exact_get_keeps_the_hold(self):
+        self.assertEqual(self.step(self.client), "pending")
+        pending = self.record()
+        for code in (403, 404, 429, 503):
+            fresh = Cloud()
+            # Positive 503 pauses need the real transport, covered in WorkReadRecoveryTest.
+            fresh.responses["work_detail"] = code, {}, {} if code == 503 else {"Retry-After": "720"}
+            if code == 429:
+                with self.assertRaisesRegex(hunt.HuntError, "429"):
+                    self.step(fresh)
+                self.assertEqual(fresh.retry_after, 720)
+            else:
+                self.assertEqual(self.step(fresh), "pending" if code == 503 else "resize_review")
+            self.assertEqual(self.record(), pending)
+            self.assertFalse(fresh.updates)
+
+    def test_private_save_failure_does_not_lose_429_or_digest(self):
+        self.client.update = 429, {}, {"opc-work-request-id": self.work_id, "Retry-After": "720"}
+        self.store.save_work_id.side_effect = hunt.HuntError("unavailable")
+        with self.assertRaisesRegex(hunt.HuntError, "429"):
+            self.step(self.client)
+        self.assertEqual(self.client.retry_after, 720)
+        self.store.save_work_id.assert_called_once_with(self.work_id)
+        self.assertEqual((self.record().state, self.record().work), ("pending", resize.digest(self.work_id)))
+        self.store.lookup_work_id.side_effect = hunt.HuntError("unavailable")
+        self.assertEqual(self.step(self.client), "resize_review")
+        self.assertEqual(len(self.client.updates), 1)

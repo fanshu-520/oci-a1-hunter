@@ -178,7 +178,7 @@ class ScheduleTest(unittest.TestCase):
         client.responses["amd"] = 400, {"code": "QuotaExceeded"}, {}
         self.session.check("pending", client)
         self.assertEqual(len(client.updates), 1)
-        fresh = waiting_for_amd(test_resize.original(4, 24))
+        fresh = waiting_for_amd(test_resize.original(2, 12))
         self.session.check("quota_paused", fresh)
         self.assertFalse(fresh.launch_bodies)
         self.assertFalse(fresh.updates)

@@ -65,6 +65,48 @@ class GuardTest(unittest.TestCase):
             with self.subTest(responses=responses), self.assertRaises(hunt.HuntError):
                 hunt.check_storage(self.client, self.cfg, "ad", 1)
 
+    def test_auto_subnet_rejects_another_domain_even_when_named_public(self):
+        wrong = dict(id="other-subnet", availabilityDomain="other-ad", displayName="public",
+                     lifecycleState="AVAILABLE", prohibitPublicIpOnVnic=False)
+        self.client.request.side_effect = [(200, [{"name": "target-ad"}], {}), (200, [wrong], {})]
+        with self.assertRaises(hunt.HuntError):
+            hunt.discover_network(self.client, self.cfg)
+
+    def test_auto_subnet_allows_regional_and_matching_domains(self):
+        wrong = dict(id="other-subnet", availabilityDomain="other-ad", displayName="public",
+                     lifecycleState="AVAILABLE", prohibitPublicIpOnVnic=False)
+        pending = dict(id="pending", availabilityDomain="target-ad", lifecycleState="PROVISIONING")
+        private = dict(id="private", availabilityDomain=None, prohibitInternetIngress=True)
+        for fields in ({"availabilityDomain": None}, {"availabilityDomain": "target-ad"}, {}):
+            with self.subTest(fields=fields):
+                usable = dict(id="usable", lifecycleState="AVAILABLE", prohibitPublicIpOnVnic=False, **fields)
+                self.client.request.side_effect = [
+                    (200, [{"name": "target-ad"}], {}), (200, [wrong, pending, private, usable], {}),
+                ]
+                self.assertEqual(hunt.discover_network(self.client, self.cfg), ("target-ad", "usable"))
+
+    def test_amd_auto_image_mismatch_stops_before_launch(self):
+        image = dict(id="image", displayName="Canonical-Ubuntu-24.04-2026.01.01-0",
+                     operatingSystem=hunt.OS_NAME, operatingSystemVersion=hunt.OS_VERSION,
+                     lifecycleState="AVAILABLE")
+        for fields in ({"operatingSystem": "Oracle Linux"}, {"operatingSystemVersion": "22.04"},
+                       {"lifecycleState": "DISABLED"}, {"displayName": "Canonical-Ubuntu-24.04-aarch64"}):
+            with (self.subTest(fields=fields),
+                  patch.multiple(hunt, HUNT_A1=False, HUNT_AMD=True, DRY_RUN=False),
+                  patch.object(hunt, "require_live_writer"), patch.object(hunt, "write_record", return_value=True)):
+                self.client.request.reset_mock()
+                self.client.request.side_effect = [
+                    (200, [dict(image, **fields)], {}), (200, [], {}), (500, {"code": "OutOfHostCapacity"}, {}),
+                ]
+                with self.assertRaises(hunt.HuntError):
+                    hunt.attempt_target(self.client, self.cfg, hunt.AMD_SHAPE, "target-ad", "subnet")
+                self.assertEqual([(c.args[0], c.args[2]) for c in self.client.request.call_args_list],
+                                 [("GET", "/20160918/images")])
+                query = self.client.request.call_args.kwargs["query"]
+                self.assertEqual(query["shape"], hunt.AMD_SHAPE)
+                for key in ("operatingSystem", "operatingSystemVersion", "lifecycleState"):
+                    self.assertEqual(query[key], image[key])
+
     def test_http_errors_keep_status_and_incomplete_reads_fail_safely(self):
         client = hunt.OciClient(self.cfg, Path("unused"))
         client._sign = Mock(return_value="unused")

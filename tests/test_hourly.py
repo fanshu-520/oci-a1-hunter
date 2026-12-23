@@ -99,7 +99,7 @@ class HandoffTest(unittest.TestCase):
                 for i, key in enumerate(ids, 3):
                     self.session.issues[i] = self.session.issue(
                         i, hunt.ready_marker(key) + "\n" + hunt.AMD_READY, "closed")
-                fresh = test_resize.Cloud(test_resize.original(4, 24))
+                fresh = test_resize.Cloud(test_resize.original(2, 12))
                 self.session.check("resize_review", fresh)
                 self.assertFalse(fresh.updates or fresh.launch_bodies)
                 self.assertTrue(all(c.args[0] == "GET" for c in self.session.api.call_args_list))
