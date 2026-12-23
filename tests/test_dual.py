@@ -50,7 +50,7 @@ class DualTest(unittest.TestCase):
         self.assertFalse(self.client.reports)
         self.assertEqual(len(self.client.launch_bodies), 1)
         self.assertEqual(len(self.client.updates), 1)
-        self.assertEqual(self.client.updates[0]["body"]["shapeConfig"], {"ocpus": 4, "memoryInGBs": 24})
+        self.assertEqual(self.client.updates[0]["body"]["shapeConfig"], {"ocpus": 2, "memoryInGBs": 12})
 
     def test_amd_capacity_rejection_releases_hold_before_resize(self):
         self.still_hunting(self.client)
@@ -78,6 +78,34 @@ class DualTest(unittest.TestCase):
         self.assertFalse(self.client.updates)
         self.assertEqual(len(self.client.launch_bodies), 1)
         self.sleep.assert_not_called()
+
+    def test_503_retry_after_stops_before_next_target_or_readback(self):
+        for limited in ("POST", "PUT"):
+            client = waiting_for_amd()
+            request = client.request
+            sent = []
+
+            def traced(method, host, path, **kwargs):
+                sent.append(method)
+                result = request(method, host, path, **kwargs)
+                if method == limited:
+                    client.retry_after = 450  # Set by the transport upon reading the headers.
+                    return 503, {"code": "OutOfHostCapacity"}, {"Retry-After": "450"}
+                return result
+
+            with self.subTest(method=limited), patch.object(client, "request", side_effect=traced):
+                self.still_hunting(client)
+                self.assertEqual(client.retry_after, 450)
+                self.assertEqual(sent[-1], limited)
+                self.assertFalse(client.holds or client.pending)
+                if limited == "PUT":
+                    self.assertEqual(client.resize_record.state, "rejected")
+                    fresh = waiting_for_amd()
+                    self.still_hunting(fresh)
+                    self.assertEqual(fresh.resize_record.state, "idle")
+                    self.assertFalse(fresh.updates)
+                else:
+                    self.assertFalse(client.updates)
 
     def test_amd_retries_two_confirmed_failures_then_only_reconciles(self):
         self.client.update = 500, {"message": "Out of host capacity"}, {}
@@ -114,11 +142,11 @@ class DualTest(unittest.TestCase):
     def test_resize_finishes_first_and_amd_can_later_launch_and_finish(self):
         self.still_hunting(self.client)
         self.assertEqual(len(self.client.updates), 1)
-        fresh = waiting_for_amd(test_resize.original(4, 24))
+        fresh = waiting_for_amd(test_resize.original(2, 12))
         self.still_hunting(fresh)
 
         def resize_notices():
-            return [issue for issue in self.session.issues.values() if "resized-4x24" in issue["body"]]
+            return [issue for issue in self.session.issues.values() if "resized-2x12" in issue["body"]]
 
         notice, = resize_notices()
         self.assertNotIn("AMD 已就绪", notice["body"])
@@ -128,7 +156,7 @@ class DualTest(unittest.TestCase):
         self.still_hunting(fresh)
         self.assertEqual([body["shape"] for body in fresh.launch_bodies], [hunt.AMD_SHAPE] * 3)
         self.assertFalse(fresh.updates)
-        ready = test_resize.Cloud(test_resize.original(4, 24))
+        ready = test_resize.Cloud(test_resize.original(2, 12))
         self.assertEqual(hunt.run(ready, make_cfg()), 0)
         self.assertTrue(self.session.disabled)
         self.assertEqual(len(resize_notices()), 1)
@@ -196,7 +224,7 @@ class DualTest(unittest.TestCase):
 
     def test_done_marker_stops_a1_checks_and_does_not_authorize_a_second_resize(self):
         from hunter import resize
-        a1 = test_resize.original(4, 24)
+        a1 = test_resize.original(2, 12)
         self.session.issues[3] = self.session.issue(3, resize.success_marker(a1["id"]), "closed")
         self.client.extra = [a1]
         self.still_hunting(self.client)

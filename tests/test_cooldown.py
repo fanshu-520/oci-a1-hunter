@@ -161,3 +161,36 @@ class CooldownTest(unittest.TestCase):
             db.execute("UPDATE hunt SET throttles=-1")
         with self.assertRaises(hunt.HuntError):
             self.cycle(1000)
+
+    def test_failed_cycle_reads_neither_clear_nor_extend_previous_pause(self):
+        LocalJournal.seed(self.path, [self.notice])
+        with closing(LocalJournal(self.path)) as journal:
+            journal.set_cooldown(5500, 2)
+        read = LocalJournal.cooldown
+        reads = 0
+
+        def fail_cycle_read(journal):
+            nonlocal reads
+            reads += 1
+            if reads == 3:  # Opening the database and loading the round's count both succeeded.
+                raise hunt.HuntError("cooldown unavailable")
+            return read(journal)
+
+        holds_fault = patch.object(hunt, "refresh_holds", side_effect=hunt.HuntError("holds unavailable"))
+        for now, fault in ((1020, holds_fault), (1140, patch.object(LocalJournal, "cooldown", fail_cycle_read))):
+            with self.subTest(now=now):
+                client = waiting_for_amd()
+                client.inventory_ok = True  # A previous cycle cannot authorize clearing this pause.
+                with fault:
+                    self.cycle(now, client)
+                self.assertEqual(hunt.LAST_STATUS, "retry")
+                self.assertFalse(client.inventory_ok)
+                self.assertFalse(client.inventory_reads or client.launch_bodies or client.updates or client.reports)
+                self.assertEqual(self.state(), (5500, 2))
+        self.assertEqual(reads, 3)
+        self.assert_paused(self.cycle(5499), 1)
+        self.assertEqual(self.state(), (5500, 2))
+        resumed = self.cycle(5500)
+        self.assertTrue(resumed.inventory_ok)
+        self.assertEqual((len(resumed.launch_bodies), len(resumed.updates)), (1, 1))
+        self.assertEqual(self.state(), (0, 0))

@@ -96,14 +96,14 @@ class QuietRecordsTest(unittest.TestCase):
 
         self.session.api.reset_mock()
         self.client.existing_amd = True
-        self.client.extra = [test_resize.original(4, 24, state="UPDATING")]
+        self.client.extra = [test_resize.original(2, 12, state="UPDATING")]
         self.session.check("pending", self.client)
         self.assertIn(hunt.AMD_READY, self.issues[5]["body"])
         self.assertEqual(self.issues[3]["state"], "closed")
         self.assertEqual(self.issues[4]["state"], "open")
         self.assertNotIn(6, self.issues)
 
-        self.client.extra = [test_resize.original(4, 24)]
+        self.client.extra = [test_resize.original(2, 12)]
         self.session.fail_payload = "disable"
         self.session.check("retry", self.client)
         self.assertIn(resize.success_marker(self.client.extra[0]["id"]), self.issues[6]["body"])

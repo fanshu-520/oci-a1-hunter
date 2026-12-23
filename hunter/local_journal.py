@@ -1,5 +1,7 @@
 """Durable, single-writer VPS storage for the hunter's bot issue records."""
 
+import hashlib
+import json
 import math
 import os
 import re
@@ -9,11 +11,43 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import parse_qs
 
+from .adaptive import BASE, Pacer
 from .github import bot_issue
 from .oci import HuntError
 
 ISSUES = "/repos/fanshu-520/oci-a1-hunter/issues"
 BOT = "github-actions[bot]"
+PACING_MAX_BYTES = 2048
+WORK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,511}")
+
+
+def _work_digest(work_id: str) -> str:
+    if type(work_id) is not str or not WORK_ID.fullmatch(work_id):
+        raise HuntError("本地工作请求标识无效")
+    return hashlib.sha256(work_id.encode("ascii")).hexdigest()
+
+
+def _validate_pacing(state: object) -> None:
+    # Only short metric names and integer counters. In particular, no opaque
+    # strings, nested objects or booleans (which are int subclasses in Python).
+    if (type(state) is not dict or any(type(k) is not str or not re.fullmatch(r"[a-z_]{1,32}", k)
+                                       or type(v) is not int for k, v in state.items())):
+        raise HuntError("调速记录只允许整数计数和有效的字段名")
+
+
+def _pacing_payload(state: dict[str, int]) -> str:
+    _validate_pacing(state)
+    payload = json.dumps(state, separators=(",", ":"), sort_keys=True)
+    if len(payload.encode("ascii")) > PACING_MAX_BYTES:
+        raise HuntError("调速记录超长")
+    return payload
+
+
+def _unique_fields(pairs: list[tuple]) -> dict:
+    state = dict(pairs)
+    if len(state) != len(pairs):
+        raise HuntError("调速记录字段重复")
+    return state
 
 
 def _connect(path: Path, readonly: bool) -> sqlite3.Connection:
@@ -107,6 +141,125 @@ class LocalJournal:
     def close(self) -> None:
         self.db.close()
 
+    def _has_work_table(self) -> bool:
+        """Accept the one schema created by save_work_id, or no table before the first save."""
+        objects = self.db.execute(
+            "SELECT type, sql FROM main.sqlite_master WHERE name='work_request' COLLATE NOCASE "
+            "OR tbl_name='work_request' COLLATE NOCASE LIMIT 2"
+        ).fetchall()
+        if not objects:
+            return False
+        # An empty SELECT cannot prove that the id upsert will work. Check the
+        # complete definition, including CHECK constraints, and reject extra
+        # triggers or indexes on this private table without a trial write.
+        kind, sql = objects[0]
+        if len(objects) != 1 or kind != "table" or not isinstance(sql, str):
+            raise HuntError("本地工作请求记录表无效")
+        definition = re.sub(r" *([(),=]) *", r"\1", " ".join(sql.lower().split()))
+        if definition != "create table work_request(id integer primary key check(id=1),work_id text not null)":
+            raise HuntError("本地工作请求记录表结构无效")
+        return True
+
+    def lookup_work_id(self, digest: str) -> str | None:
+        """Return the private identifier only for its exact public journal digest."""
+        if type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return None
+        try:
+            if not self._has_work_table():
+                return None
+            rows = self.db.execute(
+                "SELECT id, CASE WHEN typeof(work_id)='text' AND length(CAST(work_id AS BLOB)) <= 512 "
+                "THEN work_id END FROM main.work_request LIMIT 2"
+            ).fetchall()
+            if not rows:
+                return None
+            if len(rows) != 1 or rows[0][0] != 1:
+                raise HuntError("本地工作请求记录不唯一或无效")
+            work_id = rows[0][1]
+            return work_id if _work_digest(work_id) == digest else None
+        except sqlite3.Error:
+            raise HuntError("无法读取本地工作请求记录") from None
+
+    def save_work_id(self, work_id: str) -> None:
+        """Store just the latest work ID in the private DB, never in the bot issues."""
+        if self.readonly:
+            raise HuntError("只读检查不能更新本地工作请求记录")
+        digest = _work_digest(work_id)
+        try:
+            if self.db.in_transaction:
+                raise HuntError("不能在其他事务中更新本地工作请求记录")
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                if self.completed:
+                    raise HuntError("已完成，不能更新本地工作请求记录")
+                self.db.execute("CREATE TABLE IF NOT EXISTS main.work_request ("
+                                "id INTEGER PRIMARY KEY CHECK(id=1), work_id TEXT NOT NULL)")
+                before = self.db.total_changes
+                self.db.execute("INSERT INTO main.work_request(id,work_id) VALUES (1,?) "
+                                "ON CONFLICT(id) DO UPDATE SET work_id=excluded.work_id", (work_id,))
+                if self.db.total_changes != before + 1 or self.lookup_work_id(digest) != work_id:
+                    raise HuntError("本地工作请求记录写入复核失败")
+        except sqlite3.Error:
+            raise HuntError("无法保存本地工作请求记录") from None
+
+    def _has_pacing(self) -> bool:
+        row = self.db.execute("SELECT type FROM sqlite_master WHERE name='pacing' COLLATE NOCASE").fetchone()
+        if row and row[0] != "table":
+            raise HuntError("调速记录表无效")
+        return row is not None
+
+    def _pacing_row(self) -> dict[str, int] | None:
+        if not self._has_pacing():
+            return None
+        # Bound the payload and decode in Python so corrupt text is distinguishable
+        # from an SQLite I/O failure when retiring a stale tier.
+        rows = self.db.execute(
+            "SELECT id, CASE WHEN typeof(state)='text' AND length(CAST(state AS BLOB)) <= ? "
+            "THEN CAST(state AS BLOB) END FROM pacing LIMIT 2",
+            (PACING_MAX_BYTES,),
+        ).fetchall()
+        if len(rows) != 1 or rows[0][0] != 1 or not isinstance(rows[0][1], bytes):
+            raise HuntError("调速记录损坏或超长")
+        state = json.loads(rows[0][1], object_pairs_hook=_unique_fields)
+        _validate_pacing(state)
+        return state
+
+    def load_pacing(self) -> dict[str, int] | None:
+        """Read optional tuning data without migrating old or read-only databases."""
+        try:
+            return self._pacing_row()
+        except (sqlite3.Error, ValueError, RecursionError) as exc:
+            raise HuntError("无法读取调速记录") from exc
+
+    def _write_pacing_row(self, payload: str) -> None:
+        """Write within the caller's transaction, including the first table creation."""
+        if not self._has_pacing():
+            self.db.execute("CREATE TABLE IF NOT EXISTS pacing ("
+                            "id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL)")
+        before = self.db.total_changes
+        self.db.execute("INSERT INTO pacing(id,state) VALUES (1,?) "
+                        "ON CONFLICT(id) DO UPDATE SET state=excluded.state", (payload,))
+        if self.db.total_changes != before + 1:
+            raise HuntError("调速记录写入复核失败")
+
+    def save_pacing(self, state: dict[str, int]) -> None:
+        """Commit one verified snapshot separately from holds, completion and cooldown."""
+        if self.readonly:
+            raise HuntError("只读检查不能更新调速记录")
+        try:
+            payload = _pacing_payload(state)
+            if self.db.in_transaction:
+                raise HuntError("不能在其他事务中更新调速记录")
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                if self.completed:
+                    raise HuntError("已完成，不能更新调速记录")
+                self._write_pacing_row(payload)
+                if self.load_pacing() != state:
+                    raise HuntError("调速记录写入复核失败")
+        except (sqlite3.Error, ValueError) as exc:
+            raise HuntError("无法保存调速记录") from exc
+
     def cooldown(self) -> tuple[float, int]:
         """Return the shared UTC deadline and consecutive 429 count, even after a restart."""
         if self.legacy:
@@ -122,6 +275,37 @@ class LocalJournal:
                 return until, count
         raise HuntError("OCI 退避记录损坏，暂停请求")
 
+    def _retire_stale_pacing(self, until: float, count: int) -> None:
+        """Keep an old fast tier from resurfacing after the deadline is cleared."""
+        if not count:
+            return
+        deadline = int(until)
+        try:
+            state = self._pacing_row()
+        except (HuntError, ValueError, RecursionError):
+            # An unreadable optional record cannot authorize acceleration.
+            return
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR:
+                return  # A malformed optional table, e.g. a missing column.
+            raise
+        if state is not None and "delay" not in state:
+            return
+        try:
+            pace = Pacer.restore(state, deadline)
+        except ValueError:
+            # A record dated after the limit could otherwise become valid later.
+            pace = Pacer()
+        if pace.strikes >= min(count, 3) and pace.last_until == deadline:
+            return
+        # Even if the very first pacing write failed, persist the freeze in
+        # this transaction before discarding the last evidence of the 429.
+        pace.limited(deadline, 0, consecutive=count)
+        pace.delay = max(BASE, pace.delay)
+        self._write_pacing_row(_pacing_payload(pace.state()))
+        if self._pacing_row() != pace.state():
+            raise HuntError("无法核实调速档重置，保留原退避记录")
+
     def set_cooldown(self, until: float, count: int) -> None:
         if self.readonly:
             raise HuntError("只读检查不能更新退避记录")
@@ -130,10 +314,12 @@ class LocalJournal:
                 self.db.execute("BEGIN IMMEDIATE")
                 if self.completed:
                     raise HuntError("已完成，不能更新退避记录")
+                if not until and not count:
+                    self._retire_stale_pacing(*self.cooldown())
                 self.db.execute("UPDATE hunt SET retry_until=?, throttles=?", (until, count))
                 if self.cooldown() != (until, count):
                     raise HuntError("OCI 退避记录复核失败")
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, ValueError, RecursionError) as exc:
             raise HuntError("无法保存 OCI 退避记录，暂停请求") from exc
 
     def _completed(self) -> bool:

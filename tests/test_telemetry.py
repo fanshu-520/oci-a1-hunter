@@ -27,6 +27,82 @@ class TelemetryTest(unittest.TestCase):
         self.stats.cycle(status, list(lines))
         return json.loads([s for s in self.output.getvalue().splitlines() if s.startswith("{")][-1])
 
+    def test_schedule_only_appears_in_the_next_cycle_log(self):
+        original = self.cycle("retry")
+        self.assertNotIn("schedule", original)
+        before = self.file.read_bytes()
+        for wait, floor, reason in ((42, 40, "adaptive"), (127, 120, "standard"), (76, 70, "pressure"),
+                                    (7500, 120, "backoff"), (3, 40, "resume"), (3600, 0, "review")):
+            with self.subTest(reason=reason):
+                self.stats.schedule(wait, floor, reason)
+                row = self.cycle("retry")
+                self.assertEqual(row.pop("schedule"), dict(wait_s=wait, floor_s=floor, reason=reason))
+                self.assertEqual(row.keys(), original.keys())
+                self.assertNotIn("schedule", self.cycle("retry"))
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertNotIn("adaptive", self.stats.render())
+
+    def test_invalid_schedule_is_discarded_without_logging_values_or_stale_data(self):
+        private = "secret-value"
+        for args in ((private, 10, "adaptive"), (10, private, "standard"), (10, 10, private),
+                     (10, 10, [private]), (-1, 10, "backoff"), (10, -1, "review"),
+                     (True, 0, "resume"), (42, False, "adaptive"), (1.5, 0, "standard"),
+                     (10**40, 0, "standard"), (3600, 10**40, "review")):
+            with self.subTest(args=args):
+                self.stats.schedule(120, 60, "standard")
+                self.stats.schedule(*args)
+                self.assertNotIn("schedule", self.cycle("retry"))
+        self.assertNotIn(private, self.output.getvalue() + self.file.read_text())
+
+    def test_failed_telemetry_does_not_carry_the_schedule_forward(self):
+        self.stats.schedule(300, 120, "backoff")
+        with patch("hunter.summary.os.replace", side_effect=OSError):
+            self.assertEqual(self.cycle("rate_limited")["schedule"]["wait_s"], 300)
+        self.assertNotIn("schedule", self.cycle("retry"))
+
+    def test_first_query_and_later_pressure_keep_only_times_and_fixed_categories(self):
+        before = self.cycle("retry")
+        self.assertIsNone(before["first_request_unix"])
+        self.wall.return_value = 1100.125125
+        self.stats.start_request()
+        self.wall.return_value += .5
+        self.stats.observe("GET", "/private", 200, {})
+        self.stats.observe("POST", "/20160918/instances", 503, {}, shape=AMD_SHAPE)
+        self.stats.observe("GET", "/private", 429, {"message": "private"})
+        self.stats.schedule(120, 0, "backoff")
+        self.stats.checked_until = 1100.125250
+        self.stats.retry_until = 1220.625125
+        row = self.cycle("rate_limited")
+        self.assertEqual(row["first_request_unix"], 1100.125125)
+        self.assertLess(row["first_request_unix"], row["checked_until_unix"])
+        self.assertEqual(row["backoff"], {"source": "query", "http": 429})
+        self.assertNotIn("private", self.output.getvalue() + self.file.read_text())
+        clean = self.cycle("retry")
+        self.assertIsNone(clean["first_request_unix"])
+        self.assertEqual(clean.keys(), before.keys())
+        self.assertFalse({"checked_until_unix", "retry_until_unix", "first_request_unix", "backoff"}
+                         & json.loads(self.file.read_text()).keys())
+
+    def test_invalid_deadlines_are_never_log_input(self):
+        for bad in ("private", [], True, -1, float("inf"), float("nan"), 10**50):
+            self.stats.checked_until = self.stats.retry_until = bad
+            row = self.cycle("retry")
+            self.assertNotIn("checked_until_unix", row)
+            self.assertNotIn("retry_until_unix", row)
+        self.assertNotIn("private", self.output.getvalue())
+
+    def test_pause_survives_oversized_schedule_and_diagnostics_failure(self):
+        self.stats.observe("GET", "/private", 503, {})
+        self.stats.schedule(10**10, 0, "backoff")
+        self.stats.retry_until = 1000 + 10**10
+        with patch("hunter.summary.os.replace", side_effect=OSError):
+            row = self.cycle("rate_limited")
+        self.assertNotIn("schedule", row)
+        self.assertEqual(row["backoff"], {"http": 503, "source": "query"})
+        self.assertEqual(row["retry_until_unix"], 1000 + 10**10)
+        self.stats.observe("GET", "/private", 503, {})
+        self.assertNotIn("backoff", self.cycle("retry"))
+
     def test_http_categories_times_and_privacy(self):
         private = "secret-value"
         client = OciClient(make_cfg(), Path("unused"))

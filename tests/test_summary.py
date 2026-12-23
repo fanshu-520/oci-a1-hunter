@@ -34,6 +34,22 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("| A1 | 1 | 0 | 0 | 1 | 1 | 120 秒 | pending |", report)
         self.assertEqual(self.output.getvalue(), "")
 
+    def test_inventory_fallback_does_not_mask_a_failed_launch(self):
+        for detail, expected in (("创建失败：HTTP 403 NotAuthorized", "retry"),
+                                 ("retry", "retry"), ("OCI 限流（HTTP 429）", "rate_limited")):
+            with self.subTest(detail=detail):
+                self.stats.cycle(expected, [f"AMD：{detail}", "AMD：missing", "A1：missing"])
+                self.assertEqual(self.stats.targets["AMD"].latest, expected)
+                self.assertEqual(self.stats.targets["A1"].latest, "missing")
+                self.stats.cycle("no_capacity", ["AMD：no_capacity"])
+                self.assertEqual(self.stats.targets["AMD"].latest, "no_capacity")
+
+    def test_throttle_outweighs_secondary_error_only_in_same_cycle(self):
+        self.stats.cycle("rate_limited", ["AMD：rate_limited", "AMD：记录更新失败", "AMD：missing"])
+        self.assertEqual(self.stats.targets["AMD"].latest, "rate_limited")
+        self.stats.cycle("retry", ["AMD：missing"])
+        self.assertEqual(self.stats.targets["AMD"].latest, "missing")
+
     def test_hidden_review_and_record_errors_warn_once_without_echoing_input(self):
         sensitive = "private-value\n::error::unsafe"
         self.stats.observe("PUT", "/20160918/instances/" + sensitive, 500, {"message": sensitive})

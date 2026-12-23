@@ -11,10 +11,11 @@ import tempfile
 import time
 import urllib.request
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import hunt
+from hunter import adaptive
 from hunter.github import bot_history, bot_issue
 from hunter.local_journal import ISSUES, LocalJournal
 from hunter.oci import HuntError, NoRedirect
@@ -25,6 +26,8 @@ WORKFLOW = ROOT + "/actions/workflows/hunt.yml"
 BASE_SHA = "f2bea599fead110d5fe4da529542b6be8d9826c1"
 WORKFLOW_ID = 452265918
 APPROVAL = Path("/etc/oci-a1-hunter.approved")
+LAUNCH_TITLES = ("AMD 创建记录", "AMD 创建因配额或服务限制暂停")
+RESIZE_TITLES = ("A1 原地扩容记录", "A1 扩容因配额或服务限制暂停")
 
 
 def require_approval():
@@ -69,7 +72,18 @@ def check_source(*, takeover):
     print("GitHub 抢机工作流状态", flow["state"])
 
 
-def validate_snapshot(issues, host_id, *, takeover):
+def _check_resize_record(open_issues, current, host_digest):
+    if current and host_digest and current.instance != host_digest:
+        raise HuntError("原 A1 与扩容记录不匹配")
+    # An open journal whose marker disappeared must not look like a fresh start.
+    # After manual resolution a later record may take over the same role.
+    for issue in open_issues:
+        if issue["number"] == 5 or issue.get("title") in RESIZE_TITLES:
+            if not current or current.number != issue["number"]:
+                raise HuntError("A1 扩容记录状态不明")
+
+
+def validate_snapshot(issues, host_id, *, takeover, recovering=False):
     indexed = {item["number"]: item for item in issues}
     if len(indexed) != len(issues) or not {2, 4, 5} <= indexed.keys():
         raise HuntError("历史记录不完整或编号重复")
@@ -77,17 +91,21 @@ def validate_snapshot(issues, host_id, *, takeover):
             or hunt.ready_marker(host_id) not in indexed[2]["body"]):
         raise HuntError("原 A1 的就绪通知与当前宿主不匹配")
     open_items = [i for i in issues if i["state"] == "open"]
-    record = hunt.resize.read_record(open_items)
-    if record and record.instance != hunt.resize.digest(host_id):
-        raise HuntError("原 A1 与扩容记录不匹配")
+    Runtime.check_launch_record(open_items)
+    try:
+        record = hunt.resize.read_record(open_items)
+        _check_resize_record(open_items, record, hunt.resize.digest(host_id))
+    except HuntError as exc:
+        if takeover or not recovering:
+            raise
+        # The live loop checks the same records on every pass. Keep the AMD
+        # path running while the A1 path and completion remain blocked.
+        print(f"<3>{exc}，暂停扩容，继续独立核实 AMD。", flush=True)
+        return None
     if takeover:
         if (any(hunt.hold_marker(s) in i["body"] for i in open_items for s in hunt.TARGETS)
                 or (record and record.state not in ("idle", "quota"))):
             raise HuntError("存在未决请求，先核对 OCI 记录")
-        if indexed[4] in open_items and hunt.idle_marker(hunt.AMD_SHAPE) not in indexed[4]["body"]:
-            raise HuntError("AMD 创建记录状态不明")
-        if indexed[5] in open_items and (not record or record.number != 5):
-            raise HuntError("A1 扩容记录状态不明")
     return record
 
 
@@ -120,7 +138,12 @@ def identity(key, user):
         OCI_USER_OCID=user, OCI_FINGERPRINT=fingerprint,
         OCI_SSH_PUBLIC_KEY=data["metadata"]["ssh_authorized_keys"].strip(),
     )
-    return data["id"], hunt.load_config(system_key=True)
+    cfg = hunt.load_config(system_key=True)
+    ad = data.get("availabilityDomain")
+    if (not cfg.availability_domain and isinstance(ad, str)
+            and re.fullmatch(r"[A-Za-z0-9]+:AP-SINGAPORE-1-AD-1", ad)):
+        cfg = replace(cfg, availability_domain=ad)
+    return data["id"], cfg
 
 
 @contextmanager
@@ -140,10 +163,66 @@ class Runtime:
     journal: LocalJournal
     lock: object
     database: Path
+    host_digest: str = ""
 
     def __post_init__(self):
         self.original = self.database.stat()
         self.last_alert = None
+        self.session = object()
+        self.previous_round = None
+        self.probe = (hunt.ShortProbe() if os.getenv("HUNT_PROBE_15") == "true"
+                      and not hunt.PROBE_BLOCKED and not self.journal.readonly else None)
+
+    def pacing_owner(self):
+        """Identity of this uninterrupted local writer. Never put it in the journal."""
+        return (os.getpid(), Runtime, hunt.PreviousRound, adaptive.Pacer, self.session,
+                self.journal, self.journal.db, self.database, self.lock, self.host_digest)
+
+    def probe_idle(self, proof):
+        """Read the original bot records locally once more before a shorter wait."""
+        try:
+            rows = list(bot_history(self.journal.api, ISSUES))
+            opened = [i for i in rows if i["state"] == "open"]
+            self.check_launch_record(opened, {i["number"] for i in rows})
+            arm = hunt.resize.read_record(opened)
+            self.check_resize_record(opened, arm)
+            return (proof.amd == 4 and proof.arm.number == 5 and arm == proof.arm
+                    and any(i["number"] == 4 and hunt.idle_marker(hunt.AMD_SHAPE) in i["body"]
+                            and hunt.AMD_MISS in i["body"] for i in opened)
+                    and not any(hunt.hold_marker(s) in i["body"] for s in hunt.TARGETS for i in opened))
+        except (HuntError, OSError, KeyError, TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def check_launch_record(open_issues, numbers=None):
+        """Reject missing or ambiguous markers before either target can write."""
+        if numbers is not None and not {2, 4, 5} <= numbers:
+            raise HuntError("VPS 历史记录缺失，禁止当作新安装")
+        seen = False
+        for issue in open_issues:
+            body = issue.get("body") or ""
+            if not isinstance(body, str):
+                raise HuntError("本机记录正文无效，暂停提交")
+            idle = body.count(hunt.idle_marker(hunt.AMD_SHAPE))
+            held = body.count(hunt.hold_marker(hunt.AMD_SHAPE))
+            quota, miss = hunt.AMD_QUOTA in body, hunt.AMD_MISS in body
+            conflict = body.count(hunt.AMD_CONFLICT)
+            known = issue["number"] == 4 or issue.get("title") in LAUNCH_TITLES
+            if not (known or idle or held or quota or miss or conflict):
+                continue
+            # Reusing this row for AMD must never erase an A1 hold.
+            if issue["number"] == 5 or issue.get("title") in RESIZE_TITLES or hunt.resize.MARKER_PREFIX in body:
+                raise HuntError("AMD 创建与扩容记录重叠，暂停提交")
+            ids = body.count(hunt.ID_PREFIX)
+            if (seen or idle + held != 1 or (held and miss) or (quota and miss)
+                    or (conflict and (conflict != 1 or not held))
+                    or (held and quota and not (ids or conflict))
+                    or (ids and (not held or ids > 1 or not hunt.HELD_ID.search(body)))):
+                raise HuntError("AMD 创建记录状态不明，暂停提交")
+            seen = True
+
+    def check_resize_record(self, open_issues, current):
+        _check_resize_record(open_issues, current, self.host_digest)
 
     def observe_resize(self, record, *, startup=False):
         """Log recovery separately from overall AMD status, including after host reboot."""
@@ -186,8 +265,9 @@ class Runtime:
 
 def serve(db, key, cfg, host_id, lock, *, check):
     with closing(LocalJournal(db, readonly=check)) as journal:
-        record = validate_snapshot(list(bot_history(journal.api, ISSUES)), host_id, takeover=False)
-        hunt.LOCAL = Runtime(journal, lock, db)
+        record = validate_snapshot(list(bot_history(journal.api, ISSUES)), host_id,
+                                   takeover=False, recovering=not check)
+        hunt.LOCAL = Runtime(journal, lock, db, hunt.resize.digest(host_id))
         try:
             if check:
                 result = hunt.run_round(cfg, key)
@@ -195,7 +275,13 @@ def serve(db, key, cfg, host_id, lock, *, check):
             hunt.LOCAL.observe_resize(record, startup=True)
             while not journal.completed:
                 hunt.require_live_writer()
+                trial = hunt.LOCAL.probe
+                if trial:
+                    print(f"VPS 短等待资格检查，合格 {trial.pairs} 次，累计 {int(trial.seconds)} 秒，"
+                          f"换轮 {trial.handoffs} 次。", flush=True)
                 hunt.run_round(cfg, key)
+                if trial and not hunt.LOCAL.probe:
+                    print("VPS 短等待试验已退出，保留常规调速和共享退避。", flush=True)
                 if hunt.LAST_STATUS == "retired":
                     return 2
                 if not journal.completed and hunt.LAST_STATUS not in hunt.RETRY_STATES:
