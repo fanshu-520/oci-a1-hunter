@@ -15,15 +15,15 @@
 | 1 | `kenny-amd-sg` | 最多创建一台 `VM.Standard.E2.1.Micro`，1/8 OCPU / 1 GB |
 | 2 | `kenny-a1-sg` | 原 `VM.Standard.A1.Flex` 从 1 OCPU / 6 GB 更新至 2 OCPU / 12 GB，禁止补建 |
 
-系统均为 Canonical Ubuntu 24.04，启动盘各 50 GB，分配公网 IP，SSH 公钥来自
-`OCI_SSH_PUBLIC_KEY`。A1 用 aarch64，AMD 用 x86 镜像。
+系统均为 Canonical Ubuntu 24.04，启动盘各 50 GB，分配公网 IP。A1 用 aarch64，AMD 用 x86 镜像。
+VPS 从原 A1 的 IMDSv2 读取创建 AMD 用的 SSH 公钥。备用 Actions 使用 `OCI_SSH_PUBLIC_KEY`。
 
 [工作流](.github/workflows/hunt.yml) 保持 `HUNT_A1=false`、`HUNT_AMD=true`。
 A1 新建逻辑和扩容互斥。Kenny 已确认潜在费用和重启风险，授权本仓库按 `apply` 原地更新这台 A1。
 Kenny 已批准在当前正式轮跳过容量报告。AMD 直接 POST 创建，A1 在 `apply` 下直接 PUT 扩容。
 两个任务使用同一正式轮，禁止并发发起创建与扩容。不得跳过身份、费用、状态或防重复检查。
-工作流仅在本仓库默认 `apply`。如需暂停，显式设置仓库变量 `A1_RESIZE_MODE=plan`。
-删除变量会恢复自动扩容。变更下轮生效，dry run 始终只读。
+VPS 使用[服务环境](deploy/oci-a1-hunter@.service)。`@run` 可真实写入，`@check` 只读。仅暂停扩容时将当前执行端的 `A1_RESIZE_MODE` 设为 `plan`，AMD 仍可创建。
+VPS 变更按[现有服务更新流程](docs/vps.md#已接管服务的更新)生效。仓库变量仅影响备用 Actions 的新轮，本仓库删除或清空该变量会恢复 `apply`。
 遵循[扩容与恢复手册](docs/resize.md)，不更新或重开原就绪通知。
 
 ## 硬性上限（PAYG 账号，超了真扣钱）
@@ -33,7 +33,7 @@ Kenny 已批准在当前正式轮跳过容量报告。AMD 直接 POST 创建，A
   2026-12-17 运维记录中的 5/30 仅用于新旧规格叠加的配额检查，禁止当作新建或扩容目标。
 - AMD 只建 1 台 `VM.Standard.E2.1.Micro`，不建其他任何 AMD/付费规格。
 - 启动卷和普通块卷合计不得超过 200 GB Always Free 块存储额度（两台各 50 GB）。
-  其他区间如有用量，在仓库变量 `HUNT_RESERVED_STORAGE_GBS` 中预留实际占用量
+  其他区间如有用量，在 VPS 服务环境或备用 Actions 仓库变量中设置 `HUNT_RESERVED_STORAGE_GBS` 预留实际占用量
   （0–200 GB，默认 0）。检查目标可用域的启动卷、块卷、预留量及计划新增量。
   区间内现有 A1 启动卷已计入用量，勿重复预留。暂停目标的未决请求也要预留空间。
   列表不完整、容量未知或预计超额时暂停所有创建。
@@ -47,12 +47,13 @@ Kenny 已批准在当前正式轮跳过容量报告。AMD 直接 POST 创建，A
 
 ## 密钥与隐私（本仓库是 Public）
 
-- OCI API 私钥只存在 GitHub Secret `OCI_API_KEY` 里，由 Kenny 本人填入。
+- VPS 通过 [systemd 凭据](docs/vps.md#目录与凭据)读取签名密钥，正式服务不需要 GitHub 令牌。
+  备用 Actions 的 GitHub Secret `OCI_API_KEY` 由 Kenny 本人填入。
   任何 agent 不得索要、查看、打印、提交或转存私钥，也不得让 Kenny 把
   私钥发到聊天或文件里。
-- 日志、Issue、摘要、提交信息里禁止出现：私钥、Authorization 头、
-  实例公网 IP（成功通知只写实例名/规格/状态，IP 到控制台看）。
-- 其余必填 Secrets 包括 `OCI_TENANCY_OCID`、`OCI_USER_OCID`、
+- 日志、Issue、摘要、提交信息禁止出现私钥、Authorization 头、OCID、原始工作请求 ID 和实例公网 IP。
+  禁止公开本机数据库和凭据文件。成功通知只写实例名、规格和状态，IP 到控制台看。
+- 备用 Actions 的其余必填 Secrets 包括 `OCI_TENANCY_OCID`、`OCI_USER_OCID`、
   `OCI_COMPARTMENT_OCID`、`OCI_FINGERPRINT`、`OCI_SSH_PUBLIC_KEY`。
   可选的镜像、子网和可用域设置见 [README](README.md#github-secrets-与变量)。
   不要新增需要 Kenny 手工填的 Secret，除非没有别的办法且已向他说明。
@@ -61,6 +62,8 @@ Kenny 已批准在当前正式轮跳过容量报告。AMD 直接 POST 创建，A
   不要给它管理员权限或控制台密码。
 
 ## 工作流安全（不要削弱）
+
+VPS 持有正式写入权时，保持 `hunt.yml` 停用且 `HUNTER_OWNER=vps`。只有[完成回切](docs/vps.md#恢复)后才可设为 `github`。以下约束适用于备用 Actions。
 
 - 触发方式只有 `schedule`（每小时第 3 分钟备份）和 `workflow_dispatch`
   （手动运行和续派到 `main`）。禁止加入 `pull_request` /
@@ -83,9 +86,9 @@ Kenny 已批准在当前正式轮跳过容量报告。AMD 直接 POST 创建，A
   才可同轮降到 1/6。其他错误、超时和普通 5xx 禁止降档。两个机型的错误分别处理。
   `OUT_OF_HOST_CAPACITY` 或 `AVAILABLE` 且数量为 0 表示无容量。新加坡的 `AVAILABLE` 可能
   省略 `availableCount` 或返回 `null`。历史模式预检 403 时正式轮可直接尝试创建。预检不作为就绪证据。
-- 创建前复查实例，先保存并验证 `github-actions[bot]` 的开放待核实 Issue，再发起请求。
+- 创建前复查实例，先保存并验证待核实记录，再发起请求。VPS 使用本机 SQLite，备用 Actions 使用 `github-actions[bot]` 的开放 Issue。
   同一请求保持稳定的 `opc-retry-token`。未确认写入时禁止下单。不要在公开内容中写入 OCID 或令牌。
-- 创建与扩容各自复用固定标题的记录 Issue。请求中、明确无容量或普通 429 时，已有记录只 PATCH
+- 备用 Actions 为创建与扩容各自复用固定标题的记录 Issue。请求中、明确无容量或普通 429 时，已有记录只 PATCH
   `body`，不改标题、不关闭或重开、不评论、不另发失败通知。保留配额暂停提醒、跨轮限流记录和成功通知。
 - 请求已受理、超时、普通 5xx 或冲突结果不明时，保留待核实标记，禁止重发。本轮有 ID 时按原 ID 复查，跨轮用 ID 的 SHA-256
   摘要核对。旧版无摘要提醒仍应阻止下单。短暂空列表、单次 404 或 `PROVISIONING`
@@ -104,13 +107,13 @@ Kenny 已批准在当前正式轮跳过容量报告。AMD 直接 POST 创建，A
 - 原 A1 必须唯一，且匹配原机器人就绪通知。提交更新前复查清单。AMD 缺失时须确认仍无匹配，
   AMD 已就绪时须确认仍为同一台且 ID 与 A1 不同。核实 A1 原可用域、专用区间、
   1/6、运行状态、根区间和 ETag。禁止单独停机、启机或重建。
-- 独立机器人记录必须在 PUT 前保存并验证。用原 ID、ETag 和重试令牌，有工作请求则核实匹配的摘要。
+- 独立扩容记录必须在 PUT 前保存并验证。用原 ID、ETag 和重试令牌，有工作请求则核实匹配的摘要。
   若扩容明确因无容量失败或收到 HTTP 412，先确认原机仍按 1/6 运行，下一周期重查并读取新 ETag。
   同一正式轮内可按周期重试。超时、普通 5xx 和结果不明的冲突仅复查原请求，禁止重发。
 - 原 A1 已按 2/12 运行且对应工作请求已成功（如有）后，单独通知扩容成功并关闭扩容记录。
-  即使此时 AMD 仍无容量，也要保留 AMD 自动续派。后续使用已有扩容通知核实，不重复提交。
-- 两台目标实例均确认运行、ID 不同、对应通知成功且未决记录已处理，才允许自动停用工作流。
-  通知或停用失败时重试对应收尾步骤。不得自动更改配额、预算或密钥。
+  此时若 AMD 仍无容量，继续检查 AMD。后续使用已有扩容通知核实，不重复提交。
+- 两台目标实例均确认运行、ID 不同、对应通知成功且未决记录已处理，才允许 VPS 标记本地完成并退出，或由备用 Actions 自动停用工作流。
+  通知或收尾失败时重试对应步骤。不得自动更改配额、预算或密钥。
 - `off` 下仅用共享清单和旧通知核对两台不同实例均为 `RUNNING`。无法确认 A1 则
   `amd_ready` 保留定时复查。原始 1/6 就绪通知不代表扩容成功。
 
@@ -122,11 +125,12 @@ Kenny 已授权 full access。出问题先自行修复，特别严重时向 Kenn
 和派发正式轮的操作只适用于已确认回切 Actions 后的运行方式。不得在 VPS 写入期间另启一套正式任务。
 
 排查 [HTTP 500](README.md#收到-http-500-后会不会重复下单) 时，按目标分别核对写请求响应、
-分项状态和机器人记录。容量不足的判断统一使用 `hunter/oci.py` 中的 `is_capacity_error`。
+分项状态和当前执行端的记录。容量不足的判断统一使用 `hunter/oci.py` 中的 `is_capacity_error`。
 禁止仅凭 HTTP 500、`InternalError` 或总体 `no_capacity` 解除待核实状态。
 修改重试逻辑时须覆盖明确容量不足可重试、未知 5xx 跨轮不重发和记录写入失败三种情况。
 
-1. 同时检查 [Actions](https://github.com/fanshu-520/oci-a1-hunter/actions/workflows/hunt.yml)
+1. VPS 先核对[本机服务和最新周期](docs/vps.md#查看与预检)，区分 `@run` 与 `@check`。每小时看板只汇总统计，不参与调度。
+   仅在回切后同时检查 [Actions](https://github.com/fanshu-520/oci-a1-hunter/actions/workflows/hunt.yml)
    和 [Issues](https://github.com/fanshu-520/oci-a1-hunter/issues)。核对 `main`、提交 SHA、
    正式轮输入和 `Check capacity and hunt enabled targets` 步骤。排队、dry run 和跳过的步骤
    都不能计作正式轮在运行。
@@ -153,53 +157,51 @@ Kenny 已授权 full access。出问题先自行修复，特别严重时向 Kenn
    在 60–130 秒内调整，只剩 A1 明确无容量时等待 60–90 秒。
    其他失败或结果不明时不加速。遇 HTTP 429 时两个任务一起等待。
    同一 runner 连续限流时指数退避，始终遵守更长的 `Retry-After`。503 明确指定等待时也须共享暂停，单独统计。
-   `no_capacity`、`rate_limited`、
-   `pending`、`retry` 可续派。确认续派成功还要检查下一轮是否已实际执行。
-   [运行摘要说明](README.md#如何读运行摘要)
-3. 发现 `hold_failed` 时立即核对 OCI 创建结果和 Issues 读写权限。
-   自派发已中断，每小时备份仍可能触发。确认创建已失败或实例已终止、没有在途请求、
+   VPS 在同一进程内按[总体状态](README.md#如何读运行摘要)继续检查。仅备用 Actions 对 `no_capacity`、`rate_limited`、
+   `pending`、`retry` 续派，并核实下一轮已实际执行。
+3. 无法保存待核实记录时立即核对 OCI 结果。VPS 核实本机数据库、锁和存储，禁止删库解锁。退避截止未保存时按[恢复说明](docs/vps.md#退避与未决记录)处理。
+   备用 Actions 的 `hold_failed` 会中断自派发，每小时备份仍可能触发。检查 Issues 读写权限，确认创建已失败或实例已终止、没有在途请求、
    残留卷已计入用量之后，才可手动关闭对应待核实提醒。实例正常就绪时由脚本自动关闭待核实提醒。
-4. `QuotaExceeded` 或 `LimitExceeded` 明确拒绝后，复用对应机器人 Issue 暂停并提醒。
+4. `QuotaExceeded` 或 `LimitExceeded` 明确拒绝后，复用当前执行端的对应记录暂停并提醒。
    AMD 分项 `quota_paused` 允许 A1 继续，A1 分项 `resize_review` 不影响 AMD。
-   核实请求未被受理且配额问题已解决后，手动关闭该提醒，后续检查恢复对应操作。禁止自动提额。
+   核实请求未被受理且配额问题已解决后，再处理当前执行端的暂停记录。关闭 GitHub Issue 不会解除 VPS 暂停。禁止自动提额。
 5. AMD 明确无容量时，即使 A1 分项为 `resized`、`resize_plan` 或 `resize_review`，
-   总体状态仍为 `no_capacity`，必须保持 AMD 续派。
-   总体状态为 `resize_plan`、`resize_review`、`quota_paused` 或 `amd_ready` 时停止续派，保留每小时复查。
-   上一轮应续派但超过约 70 分钟无正式轮时，先查上轮摘要、续派步骤和待核实提醒。
+   总体状态仍为 `no_capacity`，必须继续检查 AMD。
+   总体状态为 `resize_plan`、`resize_review`、`quota_paused` 或 `amd_ready` 时保留每小时复查。
+   仅在已回切 Actions 且上一轮应续派但超过约 70 分钟无正式轮时，先查上轮摘要、续派步骤和待核实提醒。
    排除重复创建和超额风险后，从 `main` 派发 `dry_run=false` 并确认启动。
 
 ## 修改与发布
 
-正式执行端为 VPS 时，按 [VPS 运行手册](docs/vps.md) 使用同一把锁和本地持久记录。切换前核实无在途请求，
-仅暂停抢机进程，执行 `@check` 后恢复 `@run` 并检查首轮。保持 GitHub 工作流停用，以下 Actions 发布流程仅用于已确认回切的情况。
-
-- 修改 `hunt.py`、`hunter/` 或工作流时，同步更新受影响的测试与文档。在仓库根目录运行
+- 仅更新文档或许可证时核对链接、变更文件和远端提交。VPS 接管期间保持备用工作流停用，无需重启或部署。
+- 正式执行端为 VPS 时，按[服务更新流程](docs/vps.md#已接管服务的更新)使用同一把锁和本地持久记录。核实无在途请求、退避已保存后再切换运行版本。不得重新导入历史快照。
+- 修改 `hunt.py`、`vps.py`、`hunter/` 或工作流时，同步更新受影响的测试与文档。在仓库根目录运行
   `make check`，底层运行 `python3 -m unittest discover -b`。覆盖任一目标先完成、限流、关闭扩容、
   历史双机模式及新 runner 接管。涉及工作流时运行 `make actionlint` 并核对续派与分支条件。
-- 定时触发和续派会读取 `main`。先将候选提交推到可信分支，手动运行
+- 仅在已回切 Actions 时按以下步骤发布。定时触发和续派会读取 `main`。先将候选提交推到可信分支，手动运行
   `dry_run=true`，核对实际 SHA、`dry_run_ok` 及跳过续派的结果。
   遇到 `dry_run_incomplete` 时先处理原因，再验证。
-- 将验证过的版本发布到 `main`，核对远端提交，再手动派发 `dry_run=false`。
+  将验证过的版本发布到 `main`，核对远端提交，再手动派发 `dry_run=false`。
   正式轮可能排队，确认新版本的抢机步骤实际执行后才算上线。
-- 仅更新文档时也要核对链接和远端提交。旧轮确认 SHA 已变化会以 `retired` 结束且不再续派，须确认新版正式轮已实际执行。
+  即便只更新文档，运行中的 Actions 旧轮确认 SHA 已变化也会以 `retired` 结束且不再续派，须确认新版正式轮实际执行。
 
 ## 沟通规矩
 
 - 一律用简体中文向 Kenny 汇报。
 - 每天 18:00（UTC+8）汇报进度，无容量也报；任一台抢到立即通知，
   并发邮件到 Kenny 的邮箱（地址见 Muse 记忆，不写进本仓库）。
-- 汇报要说清：A1/AMD 各自状态、链条是否连续、最新一轮编号。
+- 每次汇报说明 A1/AMD 各自状态和执行是否连续。VPS 附最近一次正式周期时间，Actions 附最新一轮编号。
+  本机服务只写系统日志，邮件与独立看板需要分别核实。
   不要把「已调度」说成「已运行」，不要没验证就说抢到了。
 
 ## 抢齐之后（清理清单，缺一不可）
 
 1. 到 OCI 控制台确认两台实例均为 `RUNNING`，私下记录公网 IP。核实两台就绪通知、
-   待核实提醒已关闭、工作流已停用，且没有仍在执行的正式轮，再进行密钥清理。
+   待核实记录已处理、VPS 已完成退出、备用工作流已停用，且两端均无仍在执行的正式轮，再进行密钥清理。
 2. 若已启用扩容，核实原 A1 为 2/12、应用可用且无在途工作请求。复核 5/30 过渡配额，
    与 Kenny 确认是否收回余量。若仍在等待扩容，不得提前清理密钥。
 3. 首次登录前确认 SSH 入站来源已收紧到 Kenny 的公网 IP `/32`，禁止长期开放 `0.0.0.0/0`。
-4. 删除 GitHub Secret `OCI_API_KEY`；删除 OCI 专用用户
-   `a1-hunter-bot` 的 API 密钥。
+4. 经授权后撤销 OCI 专用用户 `a1-hunter-bot` 的对应 API 密钥，清理已停用服务的本机签名凭据和 GitHub Secret `OCI_API_KEY`。
 5. 检查 Always Free 用量与账单，确认无超额收费。
 6. 停用每小时检查与每日汇报任务；仓库改回 Private 或归档由 Kenny 决定。
 7. 若到 2027-01-13 仍未抢齐：向 Kenny 报告并建议轮换 API 密钥或重新评估。

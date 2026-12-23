@@ -1,9 +1,16 @@
 # OCI 新加坡实例自动化（oci-a1-hunter）
 
-**正式抢机由原新加坡 A1 上的 systemd 服务负责。** 进度、告警和恢复步骤见
-[VPS 运行手册](docs/vps.md)。GitHub 保留源码、测试和备用工作流。仓库变量
-`HUNTER_OWNER` 缺失或不精确等于 `github` 时，即便工作流被重新启用，也会跳过正式提交和续派。
-交接后的状态以 VPS 本地记录为准，历史 Issues 不再实时更新。禁止同时启用两个正式执行端。
+**正式抢机服务运行在新加坡原 A1 上。** VPS 通过 systemd 启动，执行进度以本机日志和 SQLite 记录为准。
+GitHub 保存源码、测试和备用工作流。合并代码或修改仓库变量不会更新、暂停或重启 VPS。
+
+[查看服务](docs/vps.md#查看与预检) · [暂停与恢复](docs/resize.md#紧急暂停与恢复) · [小时看板](https://github.com/fanshu-520/oci-a1-hunter/issues/6) · [8 小时实测](docs/retry-comparison.md) · [MITNC-1.0](LICENSE)
+
+| 需要做什么 | VPS 正式执行期间的做法 |
+| --- | --- |
+| 判断是否在发请求 | 查看最新 `oci_cycle` 的时间和两个目标的 `writes`。服务处于 `active` 时也可能正在退避或等待复核。 |
+| 只暂停 A1 扩容 | 在服务环境中设置 `A1_RESIZE_MODE=plan`，按[安全更新流程](docs/vps.md#已接管服务的更新)使其生效。AMD 仍可创建。 |
+| 暂停两项任务 | [停止本机正式服务](docs/resize.md#紧急暂停与恢复)，核对未决请求和自启状态。 |
+| 保持单一执行端 | 停用 [hunt.yml](.github/workflows/hunt.yml)，保持仓库变量 `HUNTER_OWNER=vps`。禁止两端同时提交。 |
 
 **正式轮先请求创建 AMD Micro，再按条件请求原地扩容 A1，两个操作都跳过容量报告。**
 AMD 确认无容量、因配额问题暂停或已就绪，且没有未决创建时，等 5 秒再处理 A1。
@@ -14,21 +21,20 @@ AMD 确认无容量、因配额问题暂停或已就绪，且没有未决创建�
 | 1 | `kenny-amd-sg` | `VM.Standard.E2.1.Micro`，1/8 OCPU / 1 GB | 没有同名或同规格实例，没有未决创建，费用检查通过 |
 | 2 | `kenny-a1-sg` | `VM.Standard.A1.Flex`，从 1 OCPU / 6 GB 升至 2 OCPU / 12 GB | AMD 无容量、配额暂停或已就绪并通知，且无未决创建。须匹配[原 A1 就绪通知 #2](https://github.com/fanshu-520/oci-a1-hunter/issues/2) |
 
-[工作流](.github/workflows/hunt.yml) 保持 `HUNT_A1=false`、`HUNT_AMD=true`。A1 的新建开关与扩容开关独立。
-VPS 模板使用 `apply`。VPS 需通过本机许可、独占锁和身份检查，备用工作流仅允许 `main` 正式轮提交。
-OCI 会重启运行中的实例。请先确认备份、可接受的停机时间、租户用量与计费规则。
-详见[扩容与异常恢复](docs/resize.md)。
+[服务模板](deploy/oci-a1-hunter@.service)中 `HUNT_A1=false` 只关闭 A1 **新建**，扩容由 `A1_RESIZE_MODE` 单独控制，默认 `apply`。
+[入口程序](vps.py)按启动模式决定是否只读。**即使模板中有 `DRY_RUN=true`，`@run` 仍能真实下单。** 只读预检使用 `@check`。
+原 A1 也是运行服务的主机。扩容会触发重启，请先核实备份、停机窗口、租户用量和计费规则。详见[扩容与恢复](docs/resize.md)。
 
 目标区域为 `ap-singapore-1`。两台机器使用 Canonical Ubuntu 24.04、50 GB 启动卷和公网 IP。
 原地扩容保留实例 ID，不新增卷。
 
 ## 查看进度
 
-[8 小时同段实测](docs/retry-comparison.md)汇总了 AMD 创建和 A1 扩容的提交次数、间隔与限流情况。可下载[脱敏汇总 CSV](docs/retry-comparison.csv)。
+- **实时排查**按[运行手册](docs/vps.md#查看与预检)查看最近一个完整周期。看 `status` 确认整体调度，再分别检查 AMD 和 A1 的状态与请求。
+- **每小时看板**由独立服务把上一个完整小时的脱敏汇总发布到 [Issue #6](https://github.com/fanshu-520/oci-a1-hunter/issues/6)。历史机器人 Issue 保留交接前的记录，不能用来判断 VPS 是否运行。
+- **历史对照**见 [8 小时实测](docs/retry-comparison.md)和[脱敏 CSV](docs/retry-comparison.csv)。两个目标在对照组共提交 781 次，在调速组共提交 2,325 次，均为明确缺货。统计按写请求发起时间分组，看板按周期结束时间归档，跨整点时两者可能不同。
 
-VPS 使用 `sudo journalctl -u oci-a1-hunter@run.service -n 30 --no-pager` 查看最近一轮。
-[每小时看板](https://github.com/fanshu-520/oci-a1-hunter/issues/6)由独立服务发布脱敏汇总。对比各自的尝试间隔、限流和无响应次数时，需选相同长度的时间窗口。
-下面有关 Actions、机器人 Issue 和续派的说明仅适用于正式回切 GitHub 后的运行方式。
+### 回切 Actions 后查看进度
 
 在 [Actions](https://github.com/fanshu-520/oci-a1-hunter/actions/workflows/hunt.yml)
 找到 `正式抢机 · main`，确认 `Check capacity and hunt enabled targets` 步骤正在执行。
@@ -39,7 +45,8 @@ AMD 就绪通知和 A1 扩容成功通知分别确认对应实例的 `RUNNING` �
 
 ## 运行方式
 
-以下为备用 GitHub 工作流。切换前必须先完成 [VPS 交接核对](docs/vps.md)，停用 VPS 后才可将 `HUNTER_OWNER` 调回 `github`。
+VPS 已接管时，按[现有服务更新流程](docs/vps.md#已接管服务的更新)维护。以下步骤仅用于**已完成[回切核对](docs/vps.md#恢复)的备用 Actions**。
+正式轮要求工作流已启用、分支为 `main` 且 `HUNTER_OWNER` 精确等于 `github`。变量缺失或值不符时跳过正式提交和续派。
 
 1. 打开 [Run workflow](https://github.com/fanshu-520/oci-a1-hunter/actions/workflows/hunt.yml)，选择 `main` 或已审查的可信分支。
    默认勾选 `dry_run`，对仍需处理的 AMD 和 A1 做一次只读检查，包括容量预检。
@@ -51,7 +58,7 @@ AMD 就绪通知和 A1 扩容成功通知分别确认对应实例的 `RUNNING` �
 
 ## 两个任务如何衔接
 
-当前配置为 `HUNT_A1=false`、`HUNT_AMD=true`。每个周期先检查专用区间实例、机器人通知和待核实记录。
+当前配置为 `HUNT_A1=false`、`HUNT_AMD=true`。每个周期先检查专用区间实例、就绪通知和待核实记录。
 同名或同规格实例尚未终止、已有 AMD 就绪通知但清单找不到原机，均不得自动补建。
 若仍需创建 AMD，通过子网、存储和 x86 镜像检查后，直接向 OCI 提交 `POST /20160918/instances`。
 
@@ -64,17 +71,16 @@ AMD 就绪通知和 A1 扩容成功通知分别确认对应实例的 `RUNNING` �
 | OCI 限流 | 两个任务一起退避，跳过后续尝试 |
 
 - **提交前**，VPS 核对本机许可、锁、数据库及宿主身份。备用 Actions 核对当前 `main` 提交和工作流启用状态。
-  两端都复查最新实例清单。创建与扩容各有独立的
-  待核实记录。确认机器人已保存对应记录后才发起请求。若 AMD 状态在等待期间发生变化，
-  放弃本次扩容。
+  两端都复查最新实例清单。创建与扩容各有独立的待核实记录，VPS 使用本机 SQLite，Actions 使用机器人 Issue。
+  每次写请求前都必须保存并回读对应记录。若 AMD 状态在等待期间发生变化，放弃本次扩容。
 - **扩容时**，核对原 A1 的 ID、可用域、运行状态、规格及 ETag。正式轮 `apply` 直接向
   `PUT /20160918/instances/{原实例 ID}` 提交 2/12 条件更新。脚本不单独发送停机、启动或重建请求。
 - **再次尝试前**，若扩容明确因无容量失败，或收到 HTTP 412，先确认原机仍以 1/6 运行，
   下一周期重新检查并读取最新 ETag。若响应不明，保留记录，只复查原请求。
-- **A1 先完成时**，单独通知扩容成功并关闭对应记录，保留 AMD 自动续派。后续核对已有通知，
-  不重复扩容。A1 待核实或扩容失败时，AMD 仍按自己的检查结果继续运行。
-- **停用前**，确认两台实例 ID 不同，AMD 与原 A1 均按目标规格运行，通知成功且未决记录已处理。
-  在 `off` 模式下，沿用关闭扩容时的双机就绪收尾规则。
+- **A1 先完成时**，单独记录扩容成功并关闭对应记录，继续检查 AMD。后续核对已有通知，不重复扩容。
+  A1 待核实或扩容失败时，AMD 仍按自己的检查结果继续运行。
+- **收尾前**，确认两台实例 ID 不同，AMD 与原 A1 均按目标规格运行，通知成功且未决记录已处理。
+  VPS 写入本机完成标记后退出。备用 Actions 停用工作流。`off` 模式只核实双机就绪，不能据此认定扩容成功。
 
 dry run 只读预检。正式轮 `plan` 仍预检 A1，AMD 照常提交创建请求。
 `AVAILABLE` 不能保证创建或扩容成功。历史 `HUNT_A1=true` 新建模式沿用原预检与降档规则，
@@ -93,9 +99,9 @@ dry run 只读预检。正式轮 `plan` 仍预检 A1，AMD 照常提交创建请
 
 ### VPS 自适应调速
 
-只在 VPS 正式运行、AMD 新建与原 A1 扩容 `apply` 同时启用、基准等待 120 秒时生效。
-每连续 **8 个完整周期**确认同一组合缺货并且记录已复核、没有未决请求，等待下限就降低 5 秒。
-从 60 秒依次降到 55、50、45、40、35、30、25、20 秒。每档另加 0–4 秒随机等待。
+VPS 正式运行时，需启用 AMD 创建、原 A1 扩容 `apply` 和 `HUNT_STEADY_RETRY=true`（默认），基准等待为 120 秒。
+同一组合连续 **8 个完整周期**确认缺货、记录已复核且没有未决请求后，才可使用更快的档位。
+初始下限为 60 秒，符合条件时每 8 个周期降低 5 秒，依次降到 55、50、45、40、35、30、25、20 秒。快档另加 0–4 秒随机等待。
 这是周期结束后的等待。双目标的两次同类提交之间还要加上串行间隔和接口耗时。
 
 - 当两边均明确缺货、AMD 已就绪或配额暂停后只剩 A1 缺货、A1 已完成后只剩 AMD 缺货时，分别计数。
@@ -108,7 +114,8 @@ dry run 只读预检。正式轮 `plan` 仍预检 A1，AMD 照常提交创建请
   重启后不会从数据库恢复这些样本。
 - **可选的短等待试验**只对 VPS 上显式设置了 `HUNT_PROBE_15=true` 的双目标正式进程生效。默认关闭。
   同一进程在 20 秒档累计至少 400 秒、16 个已等满且双写确认缺货的合格周期后，
-  在轮内有足够时间时可把 20–24 秒减为 15–19 秒。常规等待、补试与停顿不计入上述时长。
+  本轮剩余至少 60 秒、无冻结或限流保护、保留的 AMD 小时记录中没有 429，并通过全部复核时，才可把 20–24 秒减为 15–19 秒。
+  常规等待、补试与停顿不计入上述时长。
   仍先做所有查询与防重检查，AMD 和 A1 间隔至少 5 秒。末段保留 20–24 秒。
   记录异常、请求序列变化、无响应、在途、目标变化、限流或服务端要求暂停时，当前进程退出试验。
   试验资格不持久化。持久档位仍是 20 秒，首次限流按原规则退至至少 25 秒。见 [VPS 手册](docs/vps.md#短等待试验)。
@@ -145,39 +152,39 @@ dry run 只读预检。正式轮 `plan` 仍预检 A1，AMD 照常提交创建请
 上表决定基础等待。VPS 取得[自适应调速](#vps-自适应调速)资格后可使用更短的档位。
 该小时曾触发 AMD 429 时，即使配额记录随后关闭，仍保留限流样本。
 
-首次上线用本仓库 #143–179 中最后 24 个小时段的 AMD 响应计数作参考。没有固定的早晚高峰。
-按时间自动淘汰超过 72 小时的样本。仅在已有 AMD 记录正文附加小时编号、采样数和 429 次数，
-不为统计另发请求。记录缺失或无法解析时回到已有有效样本或默认间隔。补试 A1 不计入 AMD 样本。
+[分时统计](hunter/hourly.py)使用 UTC+8 的小时段。启动时的历史样本来自 2026-12-18 至 19 日，按同样的 72 小时规则淘汰。
+脚本只在已有 AMD 记录中附加小时编号、采样数和 429 次数，不为统计另发请求。记录缺失或无法解析时使用其他有效样本或默认间隔。
+补试 A1 不计入 AMD 样本。
 
 ## 如何读运行摘要
 
-每轮末尾汇总两个目标已收到响应的提交、明确缺货、429、待核实周期和距离上次提交的时间。
-人工复核、记录异常和长时间待核实会在 Actions 中产生去重警告。先看最后一条的总体状态，再看两个分项。
-AMD 明确无容量时，即使 A1 分项为 `resized`、`resize_plan` 或 `resize_review`，
-总体状态仍为 `no_capacity`，工作流会继续抢 AMD。此时应保留密钥。
-AMD 分项 `quota_paused` 表示创建因限额或配额不足暂停，A1 仍可继续。
-A1 因配额不足暂停时分项为 `resize_review`，不影响 AMD。
-GitHub 页面上的 `pending` 表示工作流在排队，以下表格里的 `pending` 是脚本对实例的判断。
+VPS 每个检查周期输出一条 `oci_cycle`，详细字段见[日志说明](docs/vps.md#如何读周期日志)。**先看总体 `status` 决定下一步，再看 `targets.AMD.state` 和 `targets.A1.state` 判断各自进度。**
+例如，AMD 明确缺货时，A1 分项即使为 `resized`、`resize_plan` 或 `resize_review`，总体仍为 `no_capacity`，继续抢 AMD 并保留凭据。
+AMD 分项 `quota_paused` 只暂停 AMD 创建。A1 配额不足时分项为 `resize_review`，不阻止 AMD 独立检查。
+Actions 页面上的 `pending` 表示排队，下表中的 `pending` 描述云端操作。
 
 | 总体状态 | 含义与处理 |
 | --- | --- |
 | `dry_run_ok` | 只读检查通过，实际能否分配资源以正式请求结果为准。 |
 | `dry_run_incomplete` | 检查出错、实例冲突或仍待核实。先处理摘要中的具体原因。 |
 | `no_capacity` | 仍有目标暂无容量，下一周期复查。 |
-| `quota_paused` | AMD 因限额或配额不足暂停，保留定时复查。核实请求未受理且配额问题解决后，手动关闭对应提醒。 |
-| `rate_limited` | OCI 返回 429，两项任务暂停。同一轮连续限流时指数退避，始终遵守更长的 `Retry-After`。 |
-| `pending` | 创建或扩容已受理、响应不明或实例正在变更。保留机器人提醒，等待复查。 |
+| `quota_paused` | AMD 已因限额或配额暂停。核实原请求未获受理并解决配额问题后，处理当前执行端的暂停记录。 |
+| `rate_limited` | 两项任务共同退避。可能遇到 429、带有效等待要求的 503，或仍在遵守已有截止时间。按实际 HTTP 响应统计 429。 |
+| `pending` | 创建或扩容已受理、结果不明或实例正在变更。保留待核实记录，只复查原操作。 |
 | `retry` | 可能涉及权限、实例冲突、通知或停用失败。脚本继续复查，持续出现时排查具体原因。 |
-| `retired` | 已确认 main 换版或工作流停用，旧轮停止写入和续派。发布者需确认新版本实际运行。 |
-| `hold_failed` | 轮末仍无法保存待核实提醒，停止自派发。每小时定时仍可能运行，立即核对 OCI 和 Issues 权限。 |
-| `resize_plan` | AMD 已就绪，A1 扩容仅检查。保留每小时定时复查。 |
-| `resize_review` | 身份、工作请求、实例状态或配置需要核实。停止自派发，保留每小时复查。 |
-| `resized` | 已复查原 A1 为 2/12 且运行中，AMD 已就绪，通知已处理，工作流已停用。 |
-| `amd_ready` | AMD 已就绪并通知，A1 尚无法核实。停止自派发，保留定时复查和密钥。请核对 A1 与原通知。 |
-| `already_exists` | 两台目标均已确认 `RUNNING`，通知已处理，工作流已成功停用。按下方清单收尾。 |
+| `retired` | Actions 旧轮发现分支、`main` 版本或工作流状态不符，停止写入和续派。核对当前执行端。 |
+| `hold_failed` | Actions 轮末未能保存待核实记录，停止续派。立即核实云端结果、Issues 权限和可能触发的定时轮。 |
+| `resize_plan` | AMD 已就绪，A1 仅做预检。 |
+| `resize_review` | 核实 A1 身份、工作请求、实际状态、配额或配置。 |
+| `resized` | **总体状态**确认原 A1 已以 2/12 运行，AMD 已就绪，通知和收尾已完成。单独的 A1 分项只说明 A1 的结果。 |
+| `amd_ready` | AMD 已就绪并通知，A1 尚无法核实。保留密钥，核对 A1 与原通知。 |
+| `already_exists` | 已核实双机运行并完成收尾。`off` 模式下仍需另查 A1 实际规格。 |
 
-正式轮以 `no_capacity`、`rate_limited`、`pending` 或 `retry` 结束时自动续派。
-总体状态为 `amd_ready`、`quota_paused`、`resize_plan` 或 `resize_review` 时等待定时复查。
+**VPS 正式服务**在同一进程内运行，每轮约 50 分钟。`no_capacity`、`rate_limited`、`pending`、`retry` 继续按计划重试。
+总体状态为 `amd_ready`、`quota_paused`、`resize_plan` 或 `resize_review` 时，未完成的服务等待一小时再核实。
+完成后正常退出。若入口收到 `retired`，则返回退出码 2。异常退出和自动重启见[服务状态](docs/vps.md#查看与预检)。
+
+**备用 Actions**在上述四种重试状态下续派到 `main`，需要人工复核时等待定时轮。
 续派步骤记录下一轮链接。响应丢失时按时间、分支、版本和正式轮身份回查，结果不明不重复派发。
 只有 CLI 未启动或明确被限流，且查询确认未找到新轮时，才允许一次退避后的补派。仍须确认下一轮已进入抢机步骤。
 当服务端 `Retry-After` 超过基准等待时，机器人在休眠前将截止时间保存到单独的 Issue。
@@ -188,27 +195,26 @@ GitHub 页面上的 `pending` 表示工作流在排队，以下表格里的 `pen
 - 工作流只接受定时和手动派发事件，自触发也使用 `workflow_dispatch`。唯一的 Action
   是锁定完整提交 SHA 的官方 `actions/checkout`，关闭凭据持久化。权限为
   `contents: read`、`issues: write` 和 `actions: write`。[工作流配置](.github/workflows/hunt.yml)
-- 脚本使用 Python 标准库和系统 OpenSSL 签名。API 私钥由 Kenny 本人写入 GitHub Secret。
-  运行时临时文件权限为 `0600`，退出时尽力覆写并删除。公开输出中禁止出现私钥、授权头和实例公网 IP。
-- 只有受信任的代码才可使用 Secrets。修改工作流或运行前先阅读 [AGENTS.md](AGENTS.md)。
+- 两端都使用 Python 标准库和系统 OpenSSL 签名。VPS 通过 [systemd 凭据](docs/vps.md#目录与凭据)读取密钥，正式服务无需 GitHub 令牌。
+  备用 Actions 从 `OCI_API_KEY` 读取私钥，运行时临时文件权限为 `0600`，退出时尽力覆写并删除。
+- 公开输出中禁止出现私钥、授权头、云资源标识或实例公网 IP。只有受信任的代码才可使用凭据。
+  修改工作流或运行前先阅读 [AGENTS.md](AGENTS.md)。
   保留专用 IAM 用户、最小权限、配额与预算保护，完成后按清单撤销密钥。
 
 ## 费用与保护
 
-- Oracle 的 PAYG 价格接口列出 A1 每月前 [3,000 OCPU 小时](https://apexapps.oracle.com/pls/apex/cetools/api/v1/products/?partNumber=B93297&currencyCode=USD)
-  和 [18,000 GB 小时](https://apexapps.oracle.com/pls/apex/cetools/api/v1/products/?partNumber=B93298&currencyCode=USD)
-  单价为零。[Always Free 文档](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
-  另列 1,500 / 9,000。请以本租户合同和实际账单为准。单台 2/12 运行 31 天会用掉 1,488 / 8,928，
-  同租户其他 A1 用量也要计算。AMD 仅允许一台 Micro。
+- [Oracle 云价目表](https://www.oracle.com/cloud/price-list/)列出付费租户的 A1 每月前 3,000 OCPU 小时和 18,000 GB 小时免费，裸金属、虚拟机和容器实例共享。
+  [Always Free 资源说明](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)列出 A1 虚拟机每月 1,500 OCPU 小时和 9,000 GB 小时。
+  **两组数字不可相加。** 单台 2/12 连续运行 31 天消耗 1,488 OCPU 小时和 8,928 GB 小时。核算时还须计入同租户其他用量，以本租户合同和实际账单为准。项目仅允许创建一台 AMD Micro。
 - 根据 2026-12-17 的运维记录，`a1-hunter-quota` 给当时的 1/6 → 4/24 原地变更预留了新旧规格叠加的
-  5 OCPU / 30 GB，块存储上限 200 GB。这不是可长期使用的免费额度。脚本不会修改配额。
-  `a1-hunter-budget` 每月 1 单位，实际或预测支出达 1% 时邮件提醒，无法阻止超支。
+  5 OCPU / 30 GB，块存储上限 200 GB。配额不代表免费额度，脚本不会修改配额。
+  当时的 `a1-hunter-budget` 每月为 1 单位，实际或预测支出达 1% 时邮件提醒。[预算告警](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/budgetsoverview.htm)无法阻止超支。
 - 创建前检查目标区间内的同名或同规格实例。脚本无法覆盖其他区间，
   仍需在控制台核对租户内的实例和当月已用额度。
-- 启动卷和普通块卷共用 200 GB。脚本合计目标区间与可用域中尚未终止的卷、区间外预留量
+- 主区域的启动卷和普通块卷共用 200 GB 免费额度。脚本合计目标区间与可用域中尚未终止的卷、区间外预留量
   和计划新增量。A1 在本区间的 50 GB 启动卷已计入现有用量，无需再填入区间外预留量。
   读取失败、分页不完整或预计超过 200 GB 时暂停创建。
-- 当前公开仓库使用 GitHub 托管的标准 runner。改为私有仓库前，先评估长循环的分钟数和费用。
+- 备用工作流使用 GitHub 托管的标准 runner。改为私有仓库前，先评估长循环的分钟数和费用。
   [GitHub Actions 使用条款](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features#actions)
 
 ## OCI 资源配置记录
@@ -248,21 +254,24 @@ set block-storage quota total-storage-gb to 200 in compartment a1-hunter
 
 ## GitHub Secrets 与变量
 
+以下设置只供[备用工作流](.github/workflows/hunt.yml)读取。VPS 用[服务环境和本机凭据](docs/vps.md#目录与凭据)。修改仓库变量、删除 Secret 或关闭 Issue 均不会暂停 VPS。
+
 | Secret | 必填 | 内容 |
 | --- | --- | --- |
 | `OCI_TENANCY_OCID` | 是 | Tenancy OCID |
 | `OCI_USER_OCID` | 是 | 专用用户 `a1-hunter-bot` 的 OCID |
 | `OCI_FINGERPRINT` | 是 | API 密钥指纹 |
-| `OCI_API_KEY` | 是 | API 私钥全文（Kenny 本人填入；工作流映射为脚本的 `OCI_PRIVATE_KEY_PEM`） |
+| `OCI_API_KEY` | 是 | 专用 API 私钥（由维护者本人填入，工作流映射为 `OCI_PRIVATE_KEY_PEM`） |
 | `OCI_COMPARTMENT_OCID` | 是 | 专用区间 `a1-hunter` 的 OCID，缺失或使用租户根 OCID 时拒绝运行 |
-| `OCI_SSH_PUBLIC_KEY` | 是 | SSH 公钥（一行，Ed25519；私钥在 Kenny 手机上） |
+| `OCI_SSH_PUBLIC_KEY` | 是 | SSH 公钥（一行，Ed25519）。不得上传 SSH 私钥。 |
 | `OCI_SUBNET_OCID` | 否 | 多个公网子网时指定；当前自动选用唯一公网子网 |
 | `OCI_IMAGE_OCID` / `OCI_AMD_IMAGE_OCID` | 否 | 分别指定 A1 / AMD 镜像。暂停期间忽略 A1 设置。校验系统版本、架构和可用状态，留空时自动选择最新匹配镜像 |
 | `OCI_AVAILABILITY_DOMAIN` | 否 | 当前自动查询（新加坡只有一个可用域） |
 
 在 **Settings → Secrets and variables → Actions → Variables** 中配置仓库变量。变更在新轮开始时读取。
-本仓库工作流未设置或清空 `A1_RESIZE_MODE` 时使用 `apply`。**暂停扩容请显式设为 `plan`，不要删除变量。**
-其他仓库运行此工作流时使用 `plan`。直接运行脚本默认 `plan`，手动 dry run 始终只读。
+`HUNTER_OWNER` 仅在完成交接并准备由 Actions 正式执行时设为 `github`。手动 dry run 始终只读。
+本仓库工作流未设置或清空 `A1_RESIZE_MODE` 时使用 `apply`。**只暂停 Actions 扩容请显式设为 `plan`。**
+其他仓库运行此工作流时使用 `plan`。直接运行 `hunt.py` 默认 `plan`。
 
 | `A1_RESIZE_MODE` | A1 扩容行为 |
 | --- | --- |
@@ -275,26 +284,27 @@ set block-storage quota total-storage-gb to 200 in compartment a1-hunter
 
 ## 日常运维
 
-- **待核实提醒** 由 `github-actions[bot]` 创建。请保留正文和隐藏标记。
-  标记只记录状态和可用的实例 ID 哈希，跨轮核对时不会公开完整 ID 或重试令牌。
-  实例就绪并通知成功后，脚本会自动关闭提醒。手动关闭前，先到 OCI 控制台确认请求已失败或实例已终止，
-  没有在途创建且残留卷已计入用量。保持 Issues 启用，读取待核实提醒失败会暂停创建。
-- **配额暂停**时，脚本把对应的机器人 Issue 更新为暂停提醒。确认请求未被受理且限额或配额问题已解决后，
-  手动关闭这条提醒，后续检查会恢复对应操作。脚本不会自动提额。
-- **链条中断** 时，先看正式轮最后的摘要、续派步骤和机器人 Issue。上轮应续派且超过约 70 分钟没有正式轮时，
-  排除未决创建和费用风险后，从 `main` 手动派发正式轮。确认新轮实际进入抢机步骤。
-- **进度汇报** 由 Muse 侧的任务负责，每小时检查、每天 18:00（UTC+8）汇报。
-  仓库工作流负责检查、创建 AMD、按模式扩容 A1 和写入 Issue。
+### VPS 正式运行时
+
+- **进度停滞**时先看[最新周期和退出状态](docs/vps.md#查看与预检)，区分共享退避、按小时复核、服务故障和已完成退出。不要同时派发 Actions。
+- **待核实**时保留本机记录，核对实例清单、工作请求、审计和卷占用。响应丢失、短暂空列表或单次 404 都不能证明请求失败。
+- **配额暂停**时先确认请求未被受理，核实租户用量和限额。按[恢复检查](docs/resize.md#恢复检查)处理本机记录，脚本不会自动提额。
+
+### 回切 Actions 后
+
+- 保留 `github-actions[bot]` 的待核实 Issue 正文和隐藏标记。实例就绪并通知成功后由脚本关闭。人工关闭前，先确认请求已失败或实例已终止、没有在途创建且残留卷已计入用量。
+- 保持 Issues 启用。配额提醒只有在确认请求未受理、配额问题已解决后才能关闭。
+- 上轮应续派且超过约 70 分钟没有正式轮时，先查摘要、续派步骤、运行队列和机器人 Issue。排除未决操作和费用风险后，再从 `main` 手动派发，并确认抢机步骤实际执行。
 
 ## 完成后的检查
 
 1. 在 OCI 控制台确认两台实例均为 `RUNNING`，私下记录公网 IP。
 2. 确认 SSH 入站来源已限制为 Kenny 的公网 IP `/32`，再用 `ssh ubuntu@<公网IP>` 登录验证。
 3. 若已扩容，核对原实例 ID、2/12、应用与网络，再与维护者核实是否需要调整原先的过渡配额。
-4. 核实两台就绪通知和待核实提醒的关闭状态，确认工作流已停用且正式轮已经结束。
-   随后删除 GitHub Secret `OCI_API_KEY` 和 OCI 专用用户 `a1-hunter-bot` 的 API 密钥。
+4. 核实就绪通知、未决记录和工作请求，确认 VPS 已完成退出、备用工作流已停用且两端均无在途操作。
+   经授权后，撤销 OCI 专用用户 `a1-hunter-bot` 的对应 API 密钥，清理已停用服务的本机凭据和 GitHub Secret `OCI_API_KEY`。仅完成一项时保留凭据。
 5. 检查 Always Free 用量与账单，确认无超额。
-6. 停用 Muse 侧每小时检查与每日汇报；仓库改回 Private 或归档由 Kenny 决定。
+6. 核对独立看板和外部汇报任务，按维护者安排停用。是否改为私有仓库或归档由维护者决定。
 
 注意：Always Free 闲置实例可能被甲骨文回收，重要数据另行备份；
 不要用假负载骗闲置检测。若到 2027-01-13 仍未抢齐，
@@ -303,7 +313,7 @@ set block-storage quota total-storage-gb to 200 in compartment a1-hunter
 ## 收到 HTTP 500 后会不会重复下单
 
 **只看 `HTTP 500 InternalError` 无法判断请求是否已受理。** 对 AMD 创建和 A1 扩容，
-请在同一次检查中查看对应目标的分项结果和机器人 Issue。日志只显示允许公开的错误码，
+请在同一次检查中查看对应目标的分项结果和待核实记录。日志只显示允许公开的错误码，
 脚本还会读取 OCI 响应中的错误消息。总体 `no_capacity` 可能只反映 AMD 的结果。
 
 | 写请求的返回结果 | 脚本如何处理 |
@@ -313,15 +323,17 @@ set block-storage quota total-storage-gb to 200 in compartment a1-hunter
 | 500 或 503 但没有上述容量证据，或遇到 502、504、超时、响应丢失 | 保留待核实记录。后续只查询该目标的实际结果，禁止盲目重发。 |
 | 429 | 两个目标一起退避，遵守 `Retry-After`。 |
 
-例如，AMD 创建请求可能已被 OCI 受理，但响应在途中丢失。脚本在发送请求前就已写入
-待核实 Issue。即使 GitHub 更换运行器，新一轮也会先读取这条记录。短暂空列表或一次 404
-均不足以再次创建。确认唯一匹配的 AMD 已为 `RUNNING` 后，脚本才会通知并关闭记录。
+带有效 `Retry-After` 的 503 会先触发共享退避。即使已确认缺货，也要等退避结束再复查原机。503 与 429 分开统计。
 
-记录 PATCH 响应异常时，先直接读取同一条机器人 Issue。已生效的写入无需重发。仅在原状态、
+例如，AMD 创建请求可能已被 OCI 受理，但响应在途中丢失。脚本发送前就已保存待核实记录。
+VPS 重启后读取本地 SQLite，备用 Actions 换运行器后读取机器人 Issue。短暂空列表或一次 404 均不足以再次创建。
+确认唯一匹配的 AMD 已为 `RUNNING` 后，脚本才会通知并关闭记录。
+
+备用 Actions 更新记录的 PATCH 响应异常时，先直接读取同一条机器人 Issue。已生效的写入无需重发。仅在原状态、
 正文、标题和版本均未变化且 main 仍可写时，按 2、5、15 秒间隔有限补写。这里不会重放 OCI 请求。
 已关闭的 AMD 就绪通知也会核对实例 ID 摘要，出现替换或多个不同摘要时暂停自动收尾。
 
-**看到“待核实”时请保留 Issue。** 长时间没有进展时，核对 OCI 实例清单、工作请求及审计日志。
+**看到“待核实”时请保留当前执行端的记录。** 长时间没有进展时，核对 OCI 实例清单、工作请求及审计日志。
 确认请求未生效、没有在途操作并核实存储占用后，才可按[恢复说明](docs/resize.md#异常处理)处理。
 状态判断见 [is_capacity_error](hunter/oci.py)。
 
@@ -335,7 +347,7 @@ set block-storage quota total-storage-gb to 200 in compartment a1-hunter
 | 实例冲突或已停机 | 同名、同规格、ID 或状态需要核对 | 到控制台核实，暂停重复创建 |
 | `NotAuthorizedOrNotFound` | 权限或资源归属问题 | 检查策略语句、compartment、子网归属 |
 | `LimitExceeded` / `QuotaExceeded` | 限额或配额不足 | 暂停对应操作并提醒，核实控制台配额与用量 |
-| 鉴权失败 / 401 | 密钥不匹配 | 检查 user OCID、fingerprint、私钥是否同一把 |
+| 鉴权失败 / 401 | 请求签名或凭据校验失败 | 检查本机时间、用户、密钥指纹及当前执行端的凭据配置，不要打印密钥 |
 | 容量预检返回 403 | 可能缺少容量报告权限 | 检查 dry run 或 `plan` 所需权限。正式轮 AMD 创建和 A1 `apply` 不调用容量报告 |
 
 ## 工程与验证
@@ -350,7 +362,11 @@ make actionlint  # 工作流静态检查，需要本地安装 actionlint
 
 | 路径 | 职责 |
 | --- | --- |
-| [hunt.py](hunt.py) | 入口、双任务调度、创建保护、通知和工作流收尾 |
+| [vps.py](vps.py) | VPS 入口、宿主身份、进程锁、一次性交接和轮次管理 |
+| [systemd 模板](deploy/oci-a1-hunter@.service) | 服务模式、默认环境、凭据与重启策略 |
+| [hunt.py](hunt.py) | 双任务调度、创建保护、短等待试验、通知和收尾 |
+| [hunter/local_journal.py](hunter/local_journal.py) | VPS 本机记录、工作请求、退避和完成状态 |
+| [hunter/adaptive.py](hunter/adaptive.py) | 连续缺货调速、限流退档和冻结 |
 | [hunter/oci.py](hunter/oci.py) | 请求签名、分页、容量、限流与实例核对 |
 | [hunter/github.py](hunter/github.py) | GitHub 请求与机器人通知查询 |
 | [hunter/resize.py](hunter/resize.py) | A1 条件更新、跨轮记录、工作请求与成功核实 |
@@ -359,13 +375,14 @@ make actionlint  # 工作流静态检查，需要本地安装 actionlint
 | [hunter/dispatch.py](hunter/dispatch.py) | 正式轮续派、查询与防重复 |
 | [tests/](tests/) | 离线测试与模拟客户端 |
 
-工作流先运行离线测试，再加载 OCI 凭据。发布步骤见 [AGENTS.md](AGENTS.md#修改与发布)。
+备用工作流先运行离线测试，再加载 OCI 凭据。发布步骤见 [AGENTS.md](AGENTS.md#修改与发布)。
 
 ## TODO 待办
 
 - [x] 实现 AMD 优先、现有 A1 从 1/6 原地更新到 2/12，隔离新建、扩容与通知记录。
 - [x] AMD 无容量时也检查 A1，任一任务先完成均保留另一任务。
 - [x] 正式轮直接提交创建和扩容请求，按周期复查，遇限流时两个任务一起退避。
+- [x] 迁移到单一 VPS 正式执行端，持久化未决请求和共享退避，发布[脱敏实测](docs/retry-comparison.md)。
 - [ ] 确认 AMD 实际就绪，核对 PAYG 用量、重启安排及 A1 扩容结果。以原实例 ID 和 2/12 运行状态为准。
 - [ ] 扩容后复核应用、账单、临时配额余量和密钥清理。
 
@@ -392,4 +409,14 @@ make actionlint  # 工作流静态检查，需要本地安装 actionlint
 - 2026-12-17，正式轮 AMD 创建与 A1 `apply` 改为直接请求。变更前的版本保存在
   [`backup/pre-direct-20261217-a62d32f`](https://github.com/fanshu-520/oci-a1-hunter/tree/backup/pre-direct-20261217-a62d32f)
   （[`a62d32f`](https://github.com/fanshu-520/oci-a1-hunter/commit/a62d32ff8f7bb43439863bbaa6dba41433a396b5)）。
+- 2026-12-20，[迁移至 VPS](https://github.com/fanshu-520/oci-a1-hunter/commit/6731007b1cf152df59732c24725376f33de2bdba)，以本机记录交接任务，保留备用 Actions。
 - 2026-12-21，将现有 A1 的原地扩容目标从 4/24 改为 2/12，达到后仅继续未完成的 AMD 任务。保留历史记录、配额与重试策略。
+- 2026-12-24（UTC+8），[PR #7](https://github.com/fanshu-520/oci-a1-hunter/pull/7) 合入自适应调速、短等待试验、恢复保护及 8 小时对照数据。
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)，自定义 SPDX 标识为 `LicenseRef-MITNC-1.0`。
+第 2 条排除 Anthropic, PBC、其继受方、受让方、关联方，以及条款所列的人员和系统。其他使用者可按条款使用、修改、分发和商用。
+
+副本或实质部分须保留版权声明、许可声明和第 2 条。再分发、再许可和衍生作品须继续遵守该条限制，禁止向被排除方转授权、转让、出售或在知情的情况下提供相关作品。
+完整范围与条件以 [LICENSE](LICENSE) 为准。许可文本来自[上游模板](https://github.com/the-shop/mitnc/blob/5230ebdd3ca877695d18482a0c079fd1074df595/LICENSE)。

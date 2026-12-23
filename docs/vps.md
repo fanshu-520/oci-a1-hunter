@@ -1,38 +1,69 @@
 # 新加坡 A1 上的抢机服务
 
-迁移基线为 GitHub 主分支 `f2bea59`。交接后由 VPS 独立运行，GitHub 端保留已停用的工作流，
-并将仓库变量 `HUNTER_OWNER` 保持为 `vps`。只有精确的 `github` 才能通过备用工作流的正式写入检查。
-批准接管之前只允许启动一次性检查。三个运行模式共享同一把进程锁。
+**已接管的主机使用本机数据库持续运行。** GitHub 保留已停用的备用工作流，仓库变量保持 `HUNTER_OWNER=vps`。
+VPS 不轮询仓库，合并 PR、关闭 Issue 或修改 Actions 变量都不会改变当前进程。仅发布文档无需操作 VPS。
+
+| 单元 | 用途 | 对 OCI 的影响 |
+| --- | --- | --- |
+| `oci-a1-hunter@run.service` | 正式执行，使用本机许可和已有数据库 | 可创建 AMD。在 `apply` 下可原地扩容 A1，触发宿主重启。 |
+| `oci-a1-hunter@check.service` | 单次预检，已有数据库时只读打开 | 查询资源和容量，不创建或修改实例，不消除未决状态。 |
+| `oci-a1-hunter@import.service` | [历史一次性交接](#批准后的交接流程)，绑定原基线 | 核对来源并导入本机状态，不提交云端变更。禁止用它修复或更新现有库。 |
+
+三个模式共用同一把进程锁。[入口程序](../vps.py)按模式设置 `DRY_RUN`，因此模板中的 `DRY_RUN=true` **不能阻止 `@run` 真实提交**。
 
 ## 查看与预检
 
+以下命令只查看本机状态。先核对服务、最近日志和最后一个正式检查周期，再判断是否需要干预。
+
 ```bash
-sudo systemctl show oci-a1-hunter@run.service -p ActiveState -p UnitFileState
+sudo systemctl show oci-a1-hunter@run.service -p ActiveState -p SubState -p UnitFileState -p Result -p ExecMainStatus -p NRestarts
 sudo journalctl -u oci-a1-hunter@run.service -n 30 --no-pager
-sudo journalctl -u oci-a1-hunter@run.service -p warning --no-pager
+sudo journalctl -u oci-a1-hunter@run.service --grep='"event":"oci_cycle"' -n 1 -o cat --no-pager
+sudo journalctl -u oci-a1-hunter@run.service -p warning -n 10 --no-pager
+sudo journalctl -u oci-a1-hunter@run.service --grep='::warning::|抢机服务暂停' -n 10 -o cat --no-pager
 ```
 
-仅在本机正式服务未运行时，用 `sudo systemctl start oci-a1-hunter@check.service` 执行预检。
-用 `sudo journalctl -u oci-a1-hunter@check.service -n 18 --no-pager` 查看结果。
-以日志末尾 `dry_run_ok` 和退出码 0 为准。预检会查询 OCI 实例、存储、子网、镜像和容量报告，不会创建或更新实例、写 GitHub 或启停其他工作流。容量报告的 `available` 不保证交付。
+`active` 只说明服务处于活动状态。用最新周期的 `utc`、`status` 和 `schedule` 区分实际提交、等待与复核。
+[日志过滤](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html)按消息正文查找，单用 `-p warning` 可能遗漏脚本打印的告警。
+[服务模板](../deploy/oci-a1-hunter@.service)配置了[失败重启](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)。
+`@run` 异常退出码为 1 时通常在 120 秒后重试。退出码 2、正常完成和手动停止不会触发该策略。用退出前的日志区分完成和中断。
+
+**仅在已有正式库且 `@run` 已停止时执行预检。** 不要为查看进度而停服务。缺库时先看[迁移限制](#批准后的交接流程)。
+
+```bash
+sudo systemctl start oci-a1-hunter@check.service
+sudo systemctl show oci-a1-hunter@check.service -p ActiveState -p Result -p ExecMainStatus
+sudo journalctl -u oci-a1-hunter@check.service -n 18 --no-pager
+```
+
+模板使用 `Type=exec`，启动命令返回时检查可能仍在执行。等本次进程结束，再核对本次日志中的 `dry_run_ok`、`Result=success` 和 `ExecMainStatus=0`。
+预检按需查询实例、存储、子网、镜像和容量报告。预检通过只说明检查成功，不能证明资源已分配或未决操作已解除。
 
 预检原 A1 时，清单与实例详情的规格、运行状态、可用域和区间必须一致。已有扩容成功通知也要复查。
 在 `apply` 下预检原 A1 从 1/6 升至 2/12 时，还会按原实例 ID 和专用区间查询一次工作请求列表，只取一项。
 HTTP 200 且返回列表表示该接口可读。若本次查到一条未结束或归属不明的工作，停止预检并核实。
 若返回 404 `NotAuthorizedOrNotFound`，仅在已接管的正式库记录完整且未标记完成、
-扩容记录空闲、AMD 记录已复核、两侧均无在途请求或冲突且其他预检通过时，才允许使用精确 ID 核验。
+扩容记录空闲且没有工作请求标记、AMD 已就绪或有可核验的空闲记录、AMD 未处于配额暂停、两侧均无在途请求或冲突且其他预检通过时，才允许使用精确 ID 核验。
 日志会明确提示列表不可用。此时没有新工作可供实际查询，具体读取权限要在 OCI 返回工作 ID 后才能确认。
 其他错误、旧待核实工作无法读取、缺失记录或结果不明时，检查不通过。详见[扩容与恢复](resize.md#核对工作请求)。
 普通双缺货周期不做这项额外查询。
 
-若 `@check` 收到 HTTP 429 或已有退避尚未到期，日志会单独输出一行 `retry_after_s=720`（示例）。
-预检只读，不会把新的限流截止时间写入数据库。按本次日志给出的秒数等满后再执行预检，
-预检通过后才启动 `@run`。切回旧版本也要遵守这段等待。
+若 `@check` 遇到 429、带有效等待要求的 503 或未到期的退避，日志会输出 `retry_after_s`（例如 `retry_after_s=720`）。
+预检不会将新截止时间写入数据库。按日志给出的秒数等满后再检查，通过后才可恢复 `@run`。回退版本也要遵守等待。
 
-每周期向系统日志写一条 `oci_cycle` JSON。按 AMD 与 A1 分列实际请求开始时间、同一目标两次尝试间隔、网络耗时和 HTTP 结果。
-`idle_s` 表示距最近一次收到响应的写请求开始已过多少秒。未收到响应的尝试单计，查询、容量预检、创建和扩容分别统计 429。
-正式周期的 `schedule` 给出计划等待 `wait_s`、调速下限 `floor_s` 和原因 `reason`。
-新日志另有以下可选字段，时间均为保留小数的 Unix 秒。旧日志没有这些字段时不能判断首次查询是否提前。
+## 如何读周期日志
+
+每个周期向系统日志写一条 `oci_cycle` JSON。`mode` 区分 `run` 和 `check`，`utc` 为周期汇总时间，`cycle` 在每轮开始时重新计数。
+
+| 要查什么 | 对应字段和口径 |
+| --- | --- |
+| 哪个目标发了请求 | 分别查看 `targets.AMD` 和 `targets.A1` 的 `state` 与 `writes`。空数组表示当周期没有记到该目标的写请求。 |
+| 间隔有多长 | `writes[].attempt_utc` 为发起时间，`interval_ms` 为同一目标相邻尝试的间隔，`elapsed_ms` 为本次请求耗时。 |
+| 是否收到响应 | `writes[].http` 为 HTTP 状态码，`null` 表示无响应。用 `last_attempt_utc` 与 `last_submit_utc` 区分最近尝试和最近收到响应的写入。 |
+| 有没有触发 429 | 按请求来源查看 `requests` 中的 `http_429` 和 `no_response`，包括查询。只看总体 `rate_limited` 会把沿用旧等待的周期也算进去。 |
+| 下一次何时尝试 | `schedule.wait_s` 是计划等待秒数，`floor_s` 是额外下限，`reason` 是原因。实际间隔还包含串行等待和接口耗时。 |
+
+`idle_s` 从最近一次有响应的写入开始时间算起。尚无此类记录时从计时起点算起。复核共享退避时使用下列可选字段，时间均为 Unix 秒。
 
 - `first_request_unix` 是本周期首个 OCI 请求开始时间，含查询和无响应请求。未请求时为 `null`。
 - `checked_until_unix` 是本周期开头从 SQLite 读到的非零旧截止。复查时比较它与首个请求时间。
@@ -40,12 +71,14 @@ HTTP 200 且返回列表表示该接口可读。若本次查到一条未结束�
 - `backoff` 只标记新退避，包含固定分类 `source` 以及实际的 `http` 值 429 或 503。
   仅沿用旧等待不会重复记入。截止在读完响应正文之前就已保存，不能用周期结束时间加计划等待代替。
 
-`adaptive` 为连续确认缺货后提速，`pressure` 为压力较大时延长等待。`backoff` 表示新收到限流，
-`resume` 表示沿用未结束的退避。`standard` 与 `review` 分别对应基础等待和转入复核。
-下限为 0 代表没有另设档位。按相邻周期写入时间判断实际间隔，注意区分补试、退避、复核和换轮。
-`review` 的 `wait_s=0` 表示本轮不再调度。若任务尚未完成，外层服务按小时复查。
-依据总体状态判断，AMD 仍明确缺货时仅 A1 分项为 `resize_review` 不会改为按小时等待。
-`telemetry.json` 只保存计时数据，损坏不会解除未决请求。系统日志是本地告警渠道，服务不发送邮件或发布 Issue。
+`adaptive` 表示连续确认缺货后提速，`pressure` 表示延长等待。`backoff` 表示新收到 429 或要求等待的 503，`resume` 表示沿用旧截止。
+`standard` 表示基础等待。`floor_s=0` 表示没有另设下限。`review` 且 `wait_s=0` 表示本轮不再调度，不能据此推断会立即提交。
+按[总体状态](../README.md#如何读运行摘要)判断后续动作。例如，仅 A1 分项为 `resize_review` 且 AMD 仍明确缺货时，服务继续检查 AMD。
+
+`telemetry.json` 只保存计时数据，损坏不会解除未决请求。正式服务将告警写入本机日志，不发邮件或写 GitHub。
+[小时看板 #6](https://github.com/fanshu-520/oci-a1-hunter/issues/6)由独立服务发布脱敏汇总，不参与写入决策。
+
+### 退避与未决记录
 
 正式运行识别到 429 响应头时，SQLite 在读取正文或更新业务记录前保存实际截止时间和连续限流次数。
 收到明确指定等待时间的 503 时使用同一保护。主截止写入失败会立即按同一截止和次数补写一次。
@@ -89,33 +122,48 @@ HTTP 200 且返回列表表示该接口可读。若本次查到一条未结束�
 ## 目录与凭据
 
 - 代码位于 `/opt/oci-a1-hunter`。systemd 模板为 `/etc/systemd/system/oci-a1-hunter@.service`，只使用系统 Python、SQLite、OpenSSL。
-- `/etc/oci-a1-hunter` 仅 root 可访问。systemd 用本机密钥保护 `oci.cred` 并将签名凭据和 `user.ocid` 只读提供给隔离的服务用户。请勿把签名密钥、用户标识或包含它们的配置纳入仓库。主机密钥丢失后需重新部署凭据。
-- 租户、专用 compartment 与创建 AMD 所用的 SSH 公钥取自原 A1 的 IMDSv2，使用原 A1 的就绪通知 #2 校验身份。当前参数沿用 0 GB 外部存储预留、AMD Micro 单台及原 A1 的 2 核 12 GB 原地扩容目标。如其他区间用量变化，先更新预留量。
-- 持久状态位于 `/var/lib/oci-a1-hunter/journal.db`。交接前的预检只导入临时副本。交接后，通知、待核实记录、限流和完成状态保存在本地 SQLite 中，不再写 GitHub Issues，也不需要给 VPS 配置 GitHub 令牌。通过 `journalctl` 查看执行结果。
+- `/etc/oci-a1-hunter` 仅 root 可访问。systemd 用 `LoadCredentialEncrypted` 将本机加密的 `oci.cred` 提供为 `oci.pem`，用 `LoadCredential` 单独提供 `user.ocid`。主机密钥丢失后需重新部署凭据。不要将这些文件、密钥或标识上传仓库。
+- 租户、专用 compartment 与 AMD 所用的 SSH 公钥来自原 A1 的 IMDSv2。脚本核对本地保留的[原始就绪通知 #2](https://github.com/fanshu-520/oci-a1-hunter/issues/2)与宿主身份。
+- 服务模板设置 `HUNT_RESERVED_STORAGE_GBS=0`。这只是默认值，其他区间实际有卷时应在服务环境中预留并核对[总用量](../README.md#费用与保护)。目标固定为单台 AMD Micro 与原 A1 原地升至 2 OCPU / 12 GB。
+- 持久状态位于 `/var/lib/oci-a1-hunter/journal.db`。通知、待核实记录、限流和完成状态保存在本机，正式服务不需要 GitHub 令牌。数据库和工作请求 ID 不得公开。
+
+## 已接管服务的更新
+
+**文档和许可证变更无需部署或重启。** 修改运行程序或服务环境时，沿用同一台宿主、独占锁和原数据库。
+
+1. 核实备用工作流已停用、没有排队或运行中的正式轮，`HUNTER_OWNER=vps`。核对当前版本、可回退版本、宿主身份与两项目标的记录。
+2. 选择无在途操作且退避已保存的窗口，按[暂停说明](resize.md#紧急暂停与恢复)停止 `@run`。若改动 systemd 单元或覆盖配置，执行 `sudo systemctl daemon-reload`。不要运行 `@import` 或覆盖数据库。
+3. 按[预检步骤](#查看与预检)核对本次结果。若出现等待要求或记录冲突，先处理原因。回退也要沿用原库，确认旧版本能识别现有记录和保护机制。
+4. 预检通过且确认仍有任务要执行时，运行 `sudo systemctl start oci-a1-hunter@run.service`。核对本次启动后的首条 `oci_cycle`、两项目标状态和实际请求或等待原因。若此前为了跨重启暂停而禁用自启，按原计划恢复并核实自启状态。
 
 ## 批准后的交接流程
 
-1. 先核实 GitHub 主分支版本、运行参数、历史记录与最新预检。确认可承受 A1 扩容重启及潜在费用。
-2. 只停用 `hunt.yml`，让现有轮次退出。将仓库变量 `HUNTER_OWNER` 设为 `vps`。核实没有正在执行或排队的任务，确认 AMD 和 A1 均无未决请求。留存 GitHub 记录和密钥。
-3. 经本人批准后，由管理员将已审核的完整基线提交号写入 root 拥有且只有 root 可写的 `/etc/oci-a1-hunter.approved`。未提供时，导入和正式服务均拒绝执行。只读检查无需该文件。
-4. 一次性运行 `oci-a1-hunter@import.service`，核查退出码及日志。它会复核仓库版本、工作流停用状态、执行队列和每条机器人记录，并拒绝覆盖现有数据库。再运行一次 `@check` 验证交接数据。
-5. 核实后才启用并启动 `oci-a1-hunter@run.service`，检查首轮实际提交和复查记录。每轮约 50 分钟，总体状态转入配额暂停或人工复核时按小时复查。两项目标确认后自动结束。若在 A1 重启前未收齐响应，保留未决状态并人工核实工作请求。
+**以下仅说明原来的一次性交接。当前 `main` 已与固定基线不同，不能照此从空库重新接管。**
+
+- [vps.py](../vps.py) 的 `BASE_SHA` 固定为 `f2bea599fead110d5fe4da529542b6be8d9826c1`。首次接管前停用工作流、排空队列，确认两端没有未决请求，核实备份、费用和重启风险。
+- `@import` 和 `@run` 需要经批准的 `/etc/oci-a1-hunter.approved`。它必须是 root 拥有的普通文件，组和其他人不可写，内容必须匹配上述完整基线。**不要把许可文件改成最新提交号。**
+- `@import` 和缺少 `journal.db` 时的 `@check` 都会校验远端工作流 ID 和 `main` 的精确提交。导入还会检查工作流已手动停用、队列已排空并逐条复核机器人记录，拒绝覆盖原库。缺库预检只使用临时副本。
+- 已有库的 `@check` 与 `@run` 不重新导入 GitHub 记录。库丢失或损坏时先停写，核实可用备份、OCI 实例、工作请求和退避截止。不得用旧 Issue 重建当前进度或绕过基线校验。
 
 ## 恢复
 
-不要并行启动 GitHub 和 VPS。交接后 VPS 无需 GitHub 凭据，也不轮询仓库变量。回切前先停止并禁用 VPS 正式服务，撤销许可文件，核对数据库、OCI 实际状态与工作请求。先处理两端记录差异，尤其是身份摘要、未决请求、暂停及成功通知。核实后才可将仓库变量设为 `github` 并恢复工作流。不要删除数据库来解除暂停，也不要重跑缺少新保护的旧版作业。
+回切到 Actions 前，先确认没有未保存的退避或在途写请求，停止并禁用 VPS 正式服务，核实自启状态并撤销本机写入许可。
+核对数据库、实际实例、工作请求和两个执行端的记录，尤其是身份摘要、未决请求、暂停、退避截止及成功通知。**VPS 期间的本地变化不会自动同步到机器人 Issue。**
+无法确认时保持两端停写。完成核对后才可设 `HUNTER_OWNER=github` 并按[备用工作流步骤](../README.md#运行方式)恢复。
+不要删除数据库、重跑旧版作业或把独立看板当成接管凭据。
 
 ## 短等待试验
 
-只有显式设置 `HUNT_PROBE_15=true` 才开启资格检查。观察窗口使用仅对 `oci-a1-hunter@run.service` 生效的
-临时 systemd 配置。确认正式进程已取得变量后撤下这份临时配置，并重新读取单元定义。当前进程可继续观察，
-之后服务重启或主机重启使用默认关闭的配置。不要在其他服务或全局设置。保持原模板、数据库、密钥及独占锁。
-若需提前停止当前试验，先核对服务端退避、在途状态和原记录，在安全窗口仅重启原单元，按上述预检流程确认。
+服务模板默认关闭短等待试验。只有 `@run` 显式设置 `HUNT_PROBE_15=true` 且启用自适应调速时才可取得资格。
+若只观察一个进程，将临时设置限定到 `oci-a1-hunter@run.service`，确认进程已取得设置后撤下临时配置并重新加载单元定义。
+当前进程保留启动环境。若配置仍在，重启后的新进程会从头检查资格。不要全局设置或为取得资格反复重启。
+若需提前退出，先撤下开关，按[现有服务更新流程](#已接管服务的更新)核查退避、未决记录和预检结果。
 
 在每轮开始时，日志显示上轮结束时已累计的合格次数、秒数和换轮次数。出现资格检查不代表已进入更快档。请用 `schedule.floor_s=15` 和下一周期的真实写入时间核实。
 原 20 秒档的 0–4 秒随机值会保留。试验从每个已核实的 20–24 秒等待及其后的双目标实际请求中，
 累计等待秒数、5 秒串行间隔与接口用时。常规等待、额外 A1 补试、日志处理、空闲和慢请求不折算为合格时间。
-必须同时满足 400 秒、16 次合格双写以及完整的身份和本地状态复核。
+必须同时满足至少 400 秒、16 次合格双写、本轮剩余至少 60 秒以及完整的身份和本地状态复核。
+冻结、限流保护或仍保留的 AMD 小时样本中出现 429 都会阻止进入短等待。
 请求较慢、时间跳变、额外分页、预设子网、实例清单矛盾、读写或日志异常会使试验退出或无法开始。
 计划中的 15 秒下限须同时核对实际后续间隔。若日志后复核失败，服务会打印取消试验及实际等待秒数的警告。
 首次 429 或带有效等待的 503 终止本进程的试验，两项目标共享退避。已经写入的 v1 调速表仍可由上版读取。
